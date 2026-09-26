@@ -477,6 +477,25 @@ services:
 	require.Error(t, err)
 }
 
+func TestComposeUlimitsSingleValue(t *testing.T) {
+	dt := []byte(`
+services:
+  app:
+    build:
+      context: .
+      ulimits:
+        nproc: 65535
+        nofile:
+          soft: 20000
+          hard: 40000
+`)
+
+	c, err := ParseCompose([]composetypes.ConfigFile{{Content: dt}}, nil)
+	require.NoError(t, err)
+	require.Len(t, c.Targets, 1)
+	require.ElementsMatch(t, []string{"nproc=65535:65535", "nofile=20000:40000"}, c.Targets[0].Ulimits)
+}
+
 func TestComposeExtDedup(t *testing.T) {
 	dt := []byte(`
 services:
