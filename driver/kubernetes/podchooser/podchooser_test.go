@@ -53,7 +53,7 @@ func newDeployment() *appsv1.Deployment {
 func newPod(name string, phase corev1.PodPhase) corev1.Pod {
 	return corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test-ns"},
-		Status:     corev1.PodStatus{Phase: phase},
+		Status:     corev1.PodStatus{Phase: phase, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
 	}
 }
 
@@ -161,7 +161,7 @@ func TestRandomPodChooserSkipsTerminatingPods(t *testing.T) {
 		pc := &RandomPodChooser{PodClient: client, Deployment: newDeployment()}
 
 		_, err := pc.ChoosePod(context.Background())
-		require.EqualError(t, err, "no running buildkit pods found")
+		require.EqualError(t, err, "no ready buildkit pods found")
 	})
 }
 
@@ -203,8 +203,73 @@ func TestStickyPodChooserSkipsTerminatingPods(t *testing.T) {
 		pc := &StickyPodChooser{Key: "key", PodClient: client, Deployment: newDeployment()}
 
 		_, err := pc.ChoosePod(context.Background())
-		require.EqualError(t, err, "no running buildkit pods found")
+		require.EqualError(t, err, "no ready buildkit pods found")
 	})
+}
+
+func TestChoosersRequireReadiness(t *testing.T) {
+	for _, controller := range []struct {
+		name        string
+		deployment  *appsv1.Deployment
+		statefulSet *appsv1.StatefulSet
+	}{
+		{name: "deployment", deployment: newDeployment()},
+		{name: "statefulset", statefulSet: &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Selector: newDeployment().Spec.Selector}}},
+	} {
+		t.Run(controller.name, func(t *testing.T) {
+			for _, mode := range []string{"random", "sticky"} {
+				t.Run(mode, func(t *testing.T) {
+					for _, condition := range []struct {
+						name   string
+						status corev1.ConditionStatus
+					}{
+						{name: "false", status: corev1.ConditionFalse},
+						{name: "unknown", status: corev1.ConditionUnknown},
+						{name: "missing"},
+					} {
+						t.Run(condition.name, func(t *testing.T) {
+							ctx := context.Background()
+							client := &fakePodClient{pods: []corev1.Pod{
+								newPod("worker-a", corev1.PodRunning),
+								newPod("worker-b", corev1.PodRunning),
+							}}
+							var chooser PodChooser = &RandomPodChooser{PodClient: client, Deployment: controller.deployment, StatefulSet: controller.statefulSet}
+							if mode == "sticky" {
+								chooser = &StickyPodChooser{Key: "same-build", PodClient: client, Deployment: controller.deployment, StatefulSet: controller.statefulSet}
+							}
+							selected, err := chooser.ChoosePod(ctx)
+							require.NoError(t, err)
+							selectedName := selected.Name
+							// In particular, invalidate the worker the sticky key actually selected.
+							for i := range client.pods {
+								if client.pods[i].Name == selectedName {
+									client.pods[i].Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+									if condition.status != "" {
+										client.pods[i].Status.Conditions = append(client.pods[i].Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: condition.status})
+									}
+								}
+							}
+							for range 20 {
+								selected, err = chooser.ChoosePod(ctx)
+								require.NoError(t, err)
+								require.NotEqual(t, selectedName, selected.Name, "an unready worker must not remain eligible")
+							}
+							// Never fall back to an unready worker when no eligible one remains.
+							client.pods = []corev1.Pod{newPod(selectedName, corev1.PodRunning)}
+							client.pods[0].Status.Conditions = nil
+							_, err = chooser.ChoosePod(ctx)
+							require.EqualError(t, err, "no ready buildkit pods found")
+							// Restored readiness makes the same worker eligible again.
+							client.pods[0] = newPod(selectedName, corev1.PodRunning)
+							selected, err = chooser.ChoosePod(ctx)
+							require.NoError(t, err)
+							require.Equal(t, selectedName, selected.Name)
+						})
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestStickyPodChooserAssignments(t *testing.T) {
@@ -257,7 +322,7 @@ func TestStickyPodChooserErrors(t *testing.T) {
 	t.Run("no pods", func(t *testing.T) {
 		pc := &StickyPodChooser{PodClient: &fakePodClient{}, Deployment: newDeployment()}
 		_, err := pc.ChoosePod(context.Background())
-		require.EqualError(t, err, "no running buildkit pods found")
+		require.EqualError(t, err, "no ready buildkit pods found")
 	})
 	t.Run("list error", func(t *testing.T) {
 		want := errors.New("list failed")
@@ -294,7 +359,7 @@ func TestStickyPodChooserRetriesEmptyList(t *testing.T) {
 			case tc.err != nil:
 				require.ErrorIs(t, err, tc.err)
 			case len(tc.pods) == 0:
-				require.EqualError(t, err, "no running buildkit pods found")
+				require.EqualError(t, err, "no ready buildkit pods found")
 			default:
 				require.NoError(t, err)
 				require.Equal(t, "pod-a", pod.Name)
