@@ -56,41 +56,45 @@ func Export(ctx context.Context, c []*client.Client, w io.Writer, records []*Rec
 		return errors.Wrap(err, "failed to export")
 	}
 
-	gz := gzip.NewWriter(w)
-	defer gz.Close()
+	return writeArchive(ctx, &chunkedProvider{mp}, w, desc)
+}
 
-	if err := imgarchive.Export(ctx, &chunkedProvider{mp}, gz, imgarchive.WithManifest(desc), imgarchive.WithSkipDockerManifest()); err != nil {
+func writeArchive(ctx context.Context, provider content.InfoReaderProvider, w io.Writer, desc ocispecs.Descriptor) error {
+	gz := gzip.NewWriter(w)
+	err := imgarchive.Export(ctx, provider, gz, imgarchive.WithManifest(desc), imgarchive.WithSkipDockerManifest())
+	closeErr := gz.Close()
+	if err != nil {
 		return errors.Wrap(err, "failed to create dockerbuild archive")
 	}
-
-	return nil
+	return closeErr
 }
 
 func export(ctx context.Context, mp *contentutil.MultiProvider, records []*Record) (ocispecs.Descriptor, error) {
-	if len(records) == 1 {
-		desc, err := exportRecord(ctx, mp, records[0])
-		if err != nil {
-			return ocispecs.Descriptor{}, errors.Wrap(err, "failed to export record")
-		}
-		return desc, nil
-	}
-
-	var idx ocispecs.Index
-	idx.MediaType = ocispecs.MediaTypeImageIndex
-	idx.SchemaVersion = 2
+	descs := make([]ocispecs.Descriptor, 0, len(records))
 
 	for _, r := range records {
 		desc, err := exportRecord(ctx, mp, r)
 		if err != nil {
 			return ocispecs.Descriptor{}, errors.Wrap(err, "failed to export record")
 		}
-		if desc.Annotations == nil {
-			desc.Annotations = make(map[string]string)
+		if len(records) > 1 {
+			desc.Annotations = map[string]string{historyReference: r.Ref}
 		}
-		desc.Annotations["vnd.buildkit.history.reference"] = r.Ref
-		idx.Manifests = append(idx.Manifests, desc)
+		descs = append(descs, desc)
 	}
 
+	return recordIndex(ctx, mp, descs)
+}
+
+func recordIndex(ctx context.Context, mp *contentutil.MultiProvider, records []ocispecs.Descriptor) (ocispecs.Descriptor, error) {
+	if len(records) == 1 {
+		return records[0], nil
+	}
+
+	var idx ocispecs.Index
+	idx.MediaType = ocispecs.MediaTypeImageIndex
+	idx.SchemaVersion = 2
+	idx.Manifests = records
 	desc, err := writeJSON(ctx, mp, idx.MediaType, idx)
 	if err != nil {
 		return ocispecs.Descriptor{}, errors.Wrap(err, "failed to write index")
