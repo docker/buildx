@@ -29,6 +29,7 @@ func RootCmd(rootcmd *cobra.Command, dockerCli command.Cli, opts RootOptions) *c
 		traceCmd(dockerCli, opts),
 		importCmd(dockerCli, opts),
 		exportCmd(dockerCli, opts),
+		mergeCmd(dockerCli),
 	)
 
 	return cmd
