@@ -10,10 +10,13 @@ import (
 	"time"
 
 	"github.com/containerd/continuity/fs/fstest"
+	"github.com/docker/buildx/store"
 	"github.com/docker/buildx/util/gitutil"
 	"github.com/docker/buildx/util/gitutil/gittestutil"
 	bkgitutil "github.com/moby/buildkit/util/gitutil"
+	"github.com/moby/buildkit/util/testutil"
 	"github.com/moby/buildkit/util/testutil/integration"
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,6 +25,7 @@ var historyTests = []func(t *testing.T, sb integration.Sandbox){
 	testHistoryExportFinalize,
 	testHistoryExportFinalizeMultiNodeRef,
 	testHistoryExportFinalizeMultiNodeAll,
+	testHistoryMerge,
 	testHistoryInspect,
 	testHistoryLs,
 	testHistoryRm,
@@ -58,7 +62,17 @@ func testHistoryExportFinalizeMultiNodeRef(t *testing.T, sb integration.Sandbox)
 		t.Skip("only testing with remote multi-node worker")
 	}
 
-	ref := buildTestProject(t, sb, withArgs("--platform=linux/amd64,linux/arm64", "--output=type=cacheonly"))
+	// Both nodes can advertise both platforms. Force a solve on each node
+	// so this export contains two records with the same build ref.
+	updateStoredBuilder(t, sb, sb.Address(), func(ng *store.NodeGroup) {
+		require.Len(t, ng.Nodes, 2)
+		ng.Nodes[0].Platforms = []ocispecs.Platform{{OS: "linux", Architecture: "amd64"}}
+		ng.Nodes[1].Platforms = []ocispecs.Platform{{OS: "linux", Architecture: "arm64"}}
+	})
+
+	dockerfile := filepath.Join(t.TempDir(), "Dockerfile")
+	require.NoError(t, os.WriteFile(dockerfile, []byte("FROM scratch\nCOPY foo /foo\n"), 0600))
+	ref := buildTestProject(t, sb, withArgs("-f", dockerfile, "--platform=linux/amd64,linux/arm64", "--output=type=cacheonly"))
 	require.NotEmpty(t, ref.Ref)
 	requireHistoryRef(t, sb, ref.Ref)
 
@@ -66,7 +80,11 @@ func testHistoryExportFinalizeMultiNodeRef(t *testing.T, sb integration.Sandbox)
 	cmd := buildxCmd(sb, withArgs("history", "export", ref.Ref, "--finalize", "--output", outFile))
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
-	require.FileExists(t, outFile)
+	out, err = buildxCmd(sb, withArgs("history", "merge", "-o", outFile, outFile, outFile)).CombinedOutput()
+	require.NoError(t, err, string(out))
+	out, err = os.ReadFile(outFile)
+	require.NoError(t, err)
+	requireMergedRecords(t, out, ref.Ref, ref.Ref)
 }
 
 func testHistoryExportFinalizeMultiNodeAll(t *testing.T, sb integration.Sandbox) {
@@ -83,6 +101,66 @@ func testHistoryExportFinalizeMultiNodeAll(t *testing.T, sb integration.Sandbox)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
 	require.FileExists(t, outFile)
+}
+
+func testHistoryMerge(t *testing.T, sb integration.Sandbox) {
+	dir := t.TempDir()
+	var refs, inputs []string
+	for range 2 {
+		ref := buildTestProject(t, sb)
+		require.NotEmpty(t, ref.Ref)
+		file := filepath.Join(dir, ref.Ref+".dockerbuild")
+		out, err := buildxCmd(sb, withArgs("history", "export", "--finalize", "-o", file, ref.Ref)).CombinedOutput()
+		require.NoError(t, err, string(out))
+		refs = append(refs, ref.Ref)
+		inputs = append(inputs, file)
+	}
+	require.NotEqual(t, refs[0], refs[1])
+
+	// Merge must work from the files alone, even with no usable builder.
+	// Replacing the first input also exercises the atomic output path.
+	require.NoError(t, os.Chmod(inputs[0], 0664))
+	cmd := buildxCmd(sb, withArgs("history", "merge", "--builder=missing-builder", "-o", inputs[0]), withArgs(inputs...))
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	info, err := os.Stat(inputs[0])
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0664), info.Mode().Perm())
+	out, err = os.ReadFile(inputs[0])
+	require.NoError(t, err)
+	requireMergedRecords(t, out, refs[0], refs[1])
+}
+
+func requireMergedRecords(t *testing.T, out []byte, firstRef, secondRef string) {
+	t.Helper()
+	files, err := testutil.ReadTarToMap(out, true)
+	require.NoError(t, err)
+	readJSON := func(name string, dst any) {
+		t.Helper()
+		require.Contains(t, files, name)
+		require.NoError(t, json.Unmarshal(files[name].Data, dst))
+	}
+	blobPath := func(desc ocispecs.Descriptor) string {
+		return path.Join(ocispecs.ImageBlobsDir, desc.Digest.Algorithm().String(), desc.Digest.Encoded())
+	}
+	var root, records ocispecs.Index
+	readJSON(ocispecs.ImageIndexFile, &root)
+	require.Len(t, root.Manifests, 1)
+	readJSON(blobPath(root.Manifests[0]), &records)
+	require.Len(t, records.Manifests, 2)
+	require.NotEqual(t, records.Manifests[0].Digest, records.Manifests[1].Digest)
+	for i, ref := range []string{firstRef, secondRef} {
+		desc := records.Manifests[i]
+		var manifest ocispecs.Manifest
+		readJSON(blobPath(desc), &manifest)
+		for _, layer := range manifest.Layers {
+			require.Contains(t, files, blobPath(layer))
+		}
+		var record struct{ Ref string }
+		readJSON(blobPath(manifest.Config), &record)
+		require.Equal(t, ref, record.Ref)
+		require.Equal(t, record.Ref, desc.Annotations["vnd.buildkit.history.reference"])
+	}
 }
 
 func testHistoryInspect(t *testing.T, sb integration.Sandbox) {
