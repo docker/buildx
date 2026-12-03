@@ -69,7 +69,49 @@ var sendGitQueryAsInput = sync.OnceValue(func() bool {
 const (
 	noDefaultAttestationsEnv = "BUILDX_NO_DEFAULT_ATTESTATIONS"
 	noDefaultOCIArtifactEnv  = "BUILDX_NO_DEFAULT_OCI_ARTIFACT"
+	// sharedKeyFullPathEnv opts into hashing the canonical full directory
+	// path for local build context shared keys instead of using only the
+	// directory basename.
+	sharedKeyFullPathEnv = "BUILDX_SHARED_KEY_FULL_PATH"
 )
+
+func sharedKeyUseFullPath() (bool, error) {
+	// Treat unset or empty as disabled to preserve the default basename key.
+	v, ok := os.LookupEnv(sharedKeyFullPathEnv)
+	if !ok || v == "" {
+		return false, nil
+	}
+	useFullPath, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, errors.Wrap(err, "invalid "+sharedKeyFullPathEnv)
+	}
+	return useFullPath, nil
+}
+
+func localContextFullPathSharedKey(path string) (string, error) {
+	// Resolve symlinks on the original path before cleaning/absolutizing so
+	// ".." segments after a symlink follow the symlink target, matching
+	// fsutil.NewFS.
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", errors.Wrapf(err, "resolve local build context path %q", path)
+	}
+	if !filepath.IsAbs(resolved) {
+		abs, err := filepath.Abs(resolved)
+		if err != nil {
+			return "", errors.Wrapf(err, "resolve local build context path %q", path)
+		}
+		// Re-resolve after Abs so symlinks in the working directory (for
+		// example /var -> /private/var on macOS) match absolute inputs.
+		resolved, err = filepath.EvalSymlinks(abs)
+		if err != nil {
+			return "", errors.Wrapf(err, "resolve local build context path %q", path)
+		}
+	}
+	// Hash the canonical path with SHA-256 so full local paths are never sent
+	// to BuildKit and the header value stays ASCII-safe.
+	return digest.FromString(resolved).String(), nil
+}
 
 // policyExplicitlyDisabled reports whether the user passed `--policy
 // disabled=true`, which suppresses both user-defined and builtin default
@@ -901,11 +943,16 @@ func loadInputs(ctx context.Context, d *driver.DriverHandle, inp *Inputs, pw pro
 	if inp.ContextPath == "" {
 		return nil, errors.New("please specify build context (e.g. \".\" for the current directory)")
 	}
+	// Parse once up front so invalid BUILDX_SHARED_KEY_FULL_PATH values fail
+	// consistently for both default and named local contexts.
+	useFullPathSharedKey, err := sharedKeyUseFullPath()
+	if err != nil {
+		return nil, err
+	}
 
 	// TODO: handle stdin, symlinks, remote contexts, check files exist
 
 	var (
-		err               error
 		dockerfileReader  io.ReadCloser
 		contextDir        string
 		remoteContext     bool
@@ -963,9 +1010,20 @@ func loadInputs(ctx context.Context, d *driver.DriverHandle, inp *Inputs, pw pro
 			return nil, err
 		}
 		contextDir = inp.ContextPath
-		sharedKey := inp.ContextPath
-		if p, err := filepath.Abs(sharedKey); err == nil {
-			sharedKey = filepath.Base(p)
+		// Default to the directory basename so existing behavior is unchanged;
+		// when BUILDX_SHARED_KEY_FULL_PATH is enabled, hash the canonical path
+		// so distinct directories never share sync state or leak full paths.
+		var sharedKey string
+		if useFullPathSharedKey {
+			sharedKey, err = localContextFullPathSharedKey(inp.ContextPath)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			sharedKey = inp.ContextPath
+			if p, err := filepath.Abs(sharedKey); err == nil {
+				sharedKey = filepath.Base(p)
+			}
 		}
 		target.SharedKey = sharedKey
 		switch inp.DockerfilePath {
@@ -1143,11 +1201,21 @@ func loadInputs(ctx context.Context, d *driver.DriverHandle, inp *Inputs, pw pro
 			return nil, err
 		}
 		target.FrontendAttrs["context:"+k] = "local:" + localName
-		sharedKey := v.Path
-		if p, err := filepath.Abs(sharedKey); err == nil {
-			sharedKey = filepath.Base(p)
+		// Named local contexts follow the same shared key mode as the default
+		// local context so matching basenames can be isolated when opted in.
+		var sharedKey string
+		if useFullPathSharedKey {
+			sharedKey, err = localContextFullPathSharedKey(v.Path)
+			if err != nil {
+				return nil, err
+			}
 		} else {
-			sharedKey = filepath.Base(sharedKey)
+			sharedKey = v.Path
+			if p, err := filepath.Abs(sharedKey); err == nil {
+				sharedKey = filepath.Base(p)
+			} else {
+				sharedKey = filepath.Base(sharedKey)
+			}
 		}
 		target.FrontendAttrs["sharedkey:localdir:"+k] = sharedKey
 	}

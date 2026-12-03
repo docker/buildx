@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -466,6 +468,172 @@ decision := {
 	require.ErrorContains(t, err, "network proxy requested by policy is not supported by the current BuildKit daemon")
 	require.ErrorContains(t, err, "please upgrade to version v0.31+")
 	require.False(t, so.ProxyNetwork)
+}
+
+func TestToSolveOptLocalContextSharedKey(t *testing.T) {
+	nodes, err := noderesolver.Resolve(t.Context(), []builder.Node{{
+		Driver: &driver.DriverHandle{Driver: exporterTestDriver{}},
+	}}, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+
+	cfg := confutil.NewConfig(nil, confutil.WithDir(t.TempDir()))
+	nodeID := cfg.TryNodeIdentifier()
+	require.NotEmpty(t, nodeID)
+
+	mkDir := func(parts ...string) string {
+		dir := filepath.Join(parts...)
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		return dir
+	}
+	solveErr := func(contextPath, namedPath string) (*client.SolveOpt, error) {
+		t.Helper()
+		opt := &Options{
+			Inputs: Inputs{
+				ContextPath: contextPath,
+				NamedContexts: map[string]NamedContext{
+					"extra": {Path: namedPath},
+				},
+			},
+			// cacheonly avoids querying a Docker daemon while exercising shared key wiring.
+			Exports: []client.ExportEntry{{Type: "cacheonly"}},
+			Policy:  []buildflags.PolicyConfig{{Disabled: true}},
+		}
+		so, release, err := toSolveOpt(t.Context(), nodes[0], false, opt, gateway.BuildOpts{}, cfg, testProgressWriter{}, nil)
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { release(nil) })
+		return so, nil
+	}
+	solve := func(contextPath, namedPath string) *client.SolveOpt {
+		t.Helper()
+		so, err := solveErr(contextPath, namedPath)
+		require.NoError(t, err)
+		return so
+	}
+	requireHashedKey := func(t *testing.T, key string, forbidden ...string) {
+		t.Helper()
+		suffix := ":" + nodeID
+		require.True(t, strings.HasSuffix(key, suffix), "key %q must end with nodeID suffix %q", key, suffix)
+		dgst := digest.Digest(strings.TrimSuffix(key, suffix))
+		require.Equal(t, digest.SHA256, dgst.Algorithm(), "key %q must use sha256 digest", key)
+		require.NoError(t, dgst.Validate(), "key %q must contain a valid sha256 digest", key)
+		for _, s := range forbidden {
+			require.NotContains(t, key, s)
+		}
+	}
+
+	firstContext := mkDir(t.TempDir(), "repo")
+	firstNamed := mkDir(t.TempDir(), "assets")
+	secondContext := mkDir(t.TempDir(), "repo")
+	secondNamed := mkDir(t.TempDir(), "assets")
+
+	t.Run("default keeps basename and node identifier", func(t *testing.T) {
+		// Verify unset, empty, and false all preserve the default basename behavior.
+		for _, tc := range []struct {
+			name string
+			set  bool
+			val  string
+		}{
+			{name: "unset", set: false},
+			{name: "empty", set: true, val: ""},
+			{name: "false", set: true, val: "false"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.set {
+					t.Setenv(sharedKeyFullPathEnv, tc.val)
+				} else if prev, ok := os.LookupEnv(sharedKeyFullPathEnv); ok {
+					require.NoError(t, os.Unsetenv(sharedKeyFullPathEnv))
+					t.Cleanup(func() { _ = os.Setenv(sharedKeyFullPathEnv, prev) })
+				}
+				so1 := solve(firstContext, firstNamed)
+				so2 := solve(secondContext, secondNamed)
+				require.Equal(t, "repo:"+nodeID, so1.SharedKey)
+				require.Equal(t, "repo:"+nodeID, so2.SharedKey)
+				require.Equal(t, "assets:"+nodeID, so1.FrontendAttrs["sharedkey:localdir:extra"])
+				require.Equal(t, "assets:"+nodeID, so2.FrontendAttrs["sharedkey:localdir:extra"])
+			})
+		}
+	})
+
+	t.Run("full path hashes distinct directories without leaking paths", func(t *testing.T) {
+		// Matching basenames in separate parent directories must produce distinct sha256 keys.
+		t.Setenv(sharedKeyFullPathEnv, "1")
+		so1 := solve(firstContext, firstNamed)
+		so2 := solve(secondContext, secondNamed)
+
+		requireHashedKey(t, so1.SharedKey, firstContext, "repo")
+		requireHashedKey(t, so2.SharedKey, secondContext, "repo")
+		require.NotEqual(t, so1.SharedKey, so2.SharedKey)
+
+		named1 := so1.FrontendAttrs["sharedkey:localdir:extra"]
+		named2 := so2.FrontendAttrs["sharedkey:localdir:extra"]
+		requireHashedKey(t, named1, firstNamed, "assets")
+		requireHashedKey(t, named2, secondNamed, "assets")
+		require.NotEqual(t, named1, named2)
+	})
+
+	t.Run("relative and absolute paths produce identical keys", func(t *testing.T) {
+		// Changing into the parent directory should yield the same key for "repo" and its absolute path.
+		t.Setenv(sharedKeyFullPathEnv, "true")
+		parent := filepath.Dir(firstContext)
+		t.Chdir(parent)
+
+		soRel := solve("repo", "repo")
+		soAbs := solve(firstContext, firstContext)
+		requireHashedKey(t, soRel.SharedKey, firstContext, "repo")
+		require.Equal(t, soAbs.SharedKey, soRel.SharedKey)
+		require.Equal(t, soAbs.FrontendAttrs["sharedkey:localdir:extra"], soRel.FrontendAttrs["sharedkey:localdir:extra"])
+		require.Equal(t, soRel.SharedKey, soRel.FrontendAttrs["sharedkey:localdir:extra"])
+	})
+
+	t.Run("resolves symlinks before cleaning parent segments", func(t *testing.T) {
+		// Keep link/../repo uncleaned so symlink resolution happens before ".." collapses, matching fsutil.NewFS.
+		t.Setenv(sharedKeyFullPathEnv, "1")
+		root := t.TempDir()
+		aRepo := mkDir(root, "a", "repo")
+		bChild := mkDir(root, "b", "child")
+		bRepo := mkDir(root, "b", "repo")
+		link := filepath.Join(root, "a", "link")
+		if err := os.Symlink(bChild, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		viaLink := link + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "repo"
+
+		soA := solve(aRepo, aRepo)
+		soB := solve(bRepo, bRepo)
+		soLink := solve(viaLink, viaLink)
+
+		require.Equal(t, soB.SharedKey, soLink.SharedKey)
+		require.NotEqual(t, soA.SharedKey, soLink.SharedKey)
+		require.Equal(t, soB.FrontendAttrs["sharedkey:localdir:extra"], soLink.FrontendAttrs["sharedkey:localdir:extra"])
+		require.NotEqual(t, soA.FrontendAttrs["sharedkey:localdir:extra"], soLink.FrontendAttrs["sharedkey:localdir:extra"])
+	})
+
+	t.Run("hashes non-ASCII paths cleanly", func(t *testing.T) {
+		// Non-ASCII characters must be hashed to an ASCII-safe sha256 digest without leaking the directory name.
+		t.Setenv(sharedKeyFullPathEnv, "1")
+		unicodeDir := mkDir(t.TempDir(), "项目")
+		so := solve(unicodeDir, unicodeDir)
+		requireHashedKey(t, so.SharedKey, unicodeDir, "项目")
+		require.Equal(t, so.SharedKey, so.FrontendAttrs["sharedkey:localdir:extra"])
+	})
+
+	t.Run("remote default context only hashes named local context", func(t *testing.T) {
+		// Remote default contexts do not set SharedKey; named local contexts still get full-path hashes.
+		t.Setenv(sharedKeyFullPathEnv, "1")
+		so := solve("https://example.com/context.tar.gz", firstNamed)
+		require.Empty(t, so.SharedKey)
+		requireHashedKey(t, so.FrontendAttrs["sharedkey:localdir:extra"], firstNamed, "assets")
+	})
+
+	t.Run("invalid boolean value returns error", func(t *testing.T) {
+		// Reject invalid values instead of silently falling back to basename mode.
+		t.Setenv(sharedKeyFullPathEnv, "invalid")
+		_, err := solveErr(firstContext, firstNamed)
+		require.ErrorContains(t, err, "invalid "+sharedKeyFullPathEnv)
+	})
 }
 
 func TestLoadInputsOCILayoutNamedContext(t *testing.T) {
