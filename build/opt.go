@@ -963,9 +963,10 @@ func loadInputs(ctx context.Context, d *driver.DriverHandle, inp *Inputs, pw pro
 			return nil, err
 		}
 		contextDir = inp.ContextPath
-		sharedKey := inp.ContextPath
-		if p, err := filepath.Abs(sharedKey); err == nil {
-			sharedKey = filepath.Base(p)
+		// Identify the actual directory before BuildKit incrementally syncs it.
+		sharedKey, err := localContextSharedKey(inp.ContextPath)
+		if err != nil {
+			return nil, err
 		}
 		target.SharedKey = sharedKey
 		switch inp.DockerfilePath {
@@ -1143,11 +1144,10 @@ func loadInputs(ctx context.Context, d *driver.DriverHandle, inp *Inputs, pw pro
 			return nil, err
 		}
 		target.FrontendAttrs["context:"+k] = "local:" + localName
-		sharedKey := v.Path
-		if p, err := filepath.Abs(sharedKey); err == nil {
-			sharedKey = filepath.Base(p)
-		} else {
-			sharedKey = filepath.Base(sharedKey)
+		// Named contexts use the same directory identity as the default context.
+		sharedKey, err := localContextSharedKey(v.Path)
+		if err != nil {
+			return nil, err
 		}
 		target.FrontendAttrs["sharedkey:localdir:"+k] = sharedKey
 	}
