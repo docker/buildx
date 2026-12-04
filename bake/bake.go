@@ -1222,6 +1222,7 @@ func (t *Target) AddOverrides(overrides map[string]Override, ent *EntitlementCon
 	// docs/bake-reference.md and https://docs.docker.com/build/bake/overrides/
 	secretOverrides := map[string]Override{}
 	secretEntitlements := map[string]struct{}{}
+	var pushOverride, loadOverride *bool
 	for key, o := range overrides {
 		value := o.Value
 		keys := strings.SplitN(key, ".", 2)
@@ -1434,13 +1435,13 @@ func (t *Target) AddOverrides(overrides map[string]Override, ent *EntitlementCon
 			if err != nil {
 				return errors.Errorf("invalid value %s for boolean key push", value)
 			}
-			t.Outputs = setPushOverride(t.Outputs, push)
+			pushOverride = &push
 		case "load":
 			load, err := strconv.ParseBool(value)
 			if err != nil {
 				return errors.Errorf("invalid value %s for boolean key load", value)
 			}
-			t.Outputs = setLoadOverride(t.Outputs, load)
+			loadOverride = &load
 		case "extra-host", "extra-hosts":
 			if len(keys) != 2 {
 				return errors.Errorf("invalid format for extra-host, expecting extra-host.<hostname>=<ip>")
@@ -1452,6 +1453,14 @@ func (t *Target) AddOverrides(overrides map[string]Override, ent *EntitlementCon
 		default:
 			return errors.Errorf("unknown key: %s", keys[0])
 		}
+	}
+	// push and load are modifiers for the final output list. Apply them after
+	// output overrides so their behavior does not depend on map iteration order.
+	if pushOverride != nil {
+		t.Outputs = setPushOverride(t.Outputs, *pushOverride)
+	}
+	if loadOverride != nil {
+		t.Outputs = setLoadOverride(t.Outputs, *loadOverride)
 	}
 	for id, o := range secretOverrides {
 		if err := t.updateSecret(id, o.Value); err != nil {
