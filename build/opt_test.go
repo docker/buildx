@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -466,6 +468,29 @@ decision := {
 	require.ErrorContains(t, err, "network proxy requested by policy is not supported by the current BuildKit daemon")
 	require.ErrorContains(t, err, "please upgrade to version v0.31+")
 	require.False(t, so.ProxyNetwork)
+}
+
+func TestLoadInputsDistinctLocalContextKeys(t *testing.T) {
+	first := filepath.Join(t.TempDir(), "repo")
+	second := filepath.Join(t.TempDir(), "repo")
+	require.NoError(t, os.Mkdir(first, 0o755))
+	require.NoError(t, os.Mkdir(second, 0o755))
+
+	// Both context entry points must distinguish directories before any sync.
+	target := &client.SolveOpt{FrontendAttrs: map[string]string{}}
+	release, err := loadInputs(context.Background(), nil, &Inputs{
+		ContextPath: first,
+		NamedContexts: map[string]NamedContext{
+			"extra": {Path: second},
+		},
+	}, testProgressWriter{}, target)
+	require.NoError(t, err)
+	t.Cleanup(release)
+
+	namedKey := target.FrontendAttrs["sharedkey:localdir:extra"]
+	require.NotEmpty(t, target.SharedKey)
+	require.NotEmpty(t, namedKey)
+	require.NotEqual(t, target.SharedKey, namedKey)
 }
 
 func TestLoadInputsOCILayoutNamedContext(t *testing.T) {
