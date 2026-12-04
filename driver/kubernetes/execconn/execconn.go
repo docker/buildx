@@ -145,9 +145,6 @@ func (c *kubeConn) CloseRead() error {
 }
 
 func (c *kubeConn) Close() error {
-	// Closing the pipes alone does not stop a remote command waiting for exit.
-	// Cancel this connection only; the parent build context remains usable.
-	c.cancel(context.Canceled)
 	var err error
 	c.stdioClosedMu.Lock()
 	stdinClosed := c.stdinClosed
@@ -161,6 +158,9 @@ func (c *kubeConn) Close() error {
 	if !stdoutClosed {
 		err = c.CloseRead()
 	}
+	// Closing the pipes alone does not stop a remote command waiting for exit.
+	// Cancel this connection only; the parent build context remains usable.
+	c.cancel(context.Canceled)
 	return err
 }
 
