@@ -19,6 +19,7 @@ package types
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,6 +113,7 @@ type ContainerSpec struct {
 	Sysctls          Mapping                          `yaml:"sysctls,omitempty" json:"sysctls,omitempty"`
 	Tmpfs            StringList                       `yaml:"tmpfs,omitempty" json:"tmpfs,omitempty"`
 	Ulimits          map[string]*UlimitsConfig        `yaml:"ulimits,omitempty" json:"ulimits,omitempty"`
+	Umask            *uint32                          `yaml:"umask,omitempty" json:"umask,omitempty"`
 	UseAPISocket     bool                             `yaml:"use_api_socket,omitempty" json:"use_api_socket,omitempty"`
 	User             string                           `yaml:"user,omitempty" json:"user,omitempty"`
 	UserNSMode       string                           `yaml:"userns_mode,omitempty" json:"userns_mode,omitempty"`
@@ -465,17 +467,25 @@ type PlacementPreferences struct {
 
 // ServiceNetworkConfig is the network configuration for a service
 type ServiceNetworkConfig struct {
-	Aliases         []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
-	DriverOpts      Options  `yaml:"driver_opts,omitempty" json:"driver_opts,omitempty"`
-	GatewayPriority int      `yaml:"gw_priority,omitempty" json:"gw_priority,omitempty"`
-	InterfaceName   string   `yaml:"interface_name,omitempty" json:"interface_name,omitempty"`
-	Ipv4Address     string   `yaml:"ipv4_address,omitempty" json:"ipv4_address,omitempty"`
-	Ipv6Address     string   `yaml:"ipv6_address,omitempty" json:"ipv6_address,omitempty"`
-	LinkLocalIPs    []string `yaml:"link_local_ips,omitempty" json:"link_local_ips,omitempty"`
-	MacAddress      string   `yaml:"mac_address,omitempty" json:"mac_address,omitempty"`
-	Priority        int      `yaml:"priority,omitempty" json:"priority,omitempty"`
+	Aliases             []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	DriverOpts          Options  `yaml:"driver_opts,omitempty" json:"driver_opts,omitempty"`
+	GatewayPriority     int      `yaml:"gw_priority,omitempty" json:"gw_priority,omitempty"`
+	InterfaceName       string   `yaml:"interface_name,omitempty" json:"interface_name,omitempty"`
+	Ipv4Address         string   `yaml:"ipv4_address,omitempty" json:"ipv4_address,omitempty"`
+	Ipv6Address         string   `yaml:"ipv6_address,omitempty" json:"ipv6_address,omitempty"`
+	LinkLocalIPs        []string `yaml:"link_local_ips,omitempty" json:"link_local_ips,omitempty"`
+	MacAddress          string   `yaml:"mac_address,omitempty" json:"mac_address,omitempty"`
+	Priority            int      `yaml:"priority,omitempty" json:"priority,omitempty"`
+	UseServiceNameAlias *bool    `yaml:"use_service_name_alias,omitempty" json:"use_service_name_alias,omitempty"`
 
 	Extensions Extensions `yaml:"#extensions,inline,omitempty" json:"-"`
+}
+
+// ServiceNameAliasEnabled tells whether the service name is registered as an
+// alias on the network: true unless use_service_name_alias is explicitly false.
+// It is safe to call on a nil receiver, which the short `networks` syntax yields.
+func (n *ServiceNetworkConfig) ServiceNameAliasEnabled() bool {
+	return n == nil || n.UseServiceNameAlias == nil || *n.UseServiceNameAlias
 }
 
 // ServicePortConfig is the port configuration for a service
@@ -663,13 +673,25 @@ func (f *FileMode) DecodeMapstructure(value interface{}) error {
 	switch v := value.(type) {
 	case *FileMode:
 		return nil
+	// the Docker CLI reads a file mode as an unsigned 32 bit number
 	case string:
-		i, err := strconv.ParseInt(v, 8, 64)
+		// A string is an octal number, `440` being 0o440 (the Docker CLI
+		// reads it as decimal, with base 0, so that `mode=440` is 0o670
+		// there). A leading 0 selects the CLI's own syntax, of which the
+		// octal one is a subset: `0440`, `0o440`, `0x1ff` and `0b101`.
+		base := 8
+		if strings.HasPrefix(v, "0") {
+			base = 0
+		}
+		i, err := strconv.ParseUint(v, base, 32)
 		if err != nil {
-			return err
+			return fmt.Errorf("invalid file mode %q: must be an octal number, or a number with a 0o, 0x or 0b prefix, that fits in 32 bits", v)
 		}
 		*f = FileMode(i)
 	case int:
+		if v < 0 || int64(v) > math.MaxUint32 {
+			return fmt.Errorf("invalid file mode %d: must be a non-negative number that fits in 32 bits", v)
+		}
 		*f = FileMode(v)
 	default:
 		return fmt.Errorf("unexpected value type %T for mode", value)
@@ -719,11 +741,19 @@ func (u *UlimitsConfig) DecodeMapstructure(value interface{}) error {
 		u.Single = 0
 		soft, ok := v["soft"]
 		if ok {
-			u.Soft = soft.(int)
+			limit, isInt := soft.(int)
+			if !isInt {
+				return fmt.Errorf("invalid type %T for ulimit soft limit", soft)
+			}
+			u.Soft = limit
 		}
 		hard, ok := v["hard"]
 		if ok {
-			u.Hard = hard.(int)
+			limit, isInt := hard.(int)
+			if !isInt {
+				return fmt.Errorf("invalid type %T for ulimit hard limit", hard)
+			}
+			u.Hard = limit
 		}
 	default:
 		return fmt.Errorf("unexpected value type %T for ulimit", value)
