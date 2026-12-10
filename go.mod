@@ -33,7 +33,7 @@ require (
 	github.com/moby/moby/client v0.6.0
 	github.com/moby/policy-helpers v0.0.0-20261111163703-6acab594b423
 	github.com/moby/sys/atomicwriter v0.1.0
-	github.com/moby/sys/mountinfo v0.7.3
+	github.com/moby/sys/mountinfo v0.8.0
 	github.com/morikuni/aec v1.1.0
 	github.com/open-policy-agent/opa v1.19.0
 	github.com/opencontainers/go-digest v1.0.0
