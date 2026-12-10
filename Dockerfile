@@ -17,7 +17,7 @@ ARG GOTESTSUM_VERSION=v1.13.0
 # renovate: datasource=docker depName=registry
 ARG REGISTRY_VERSION=3.1.3
 # renovate: datasource=docker depName=moby/buildkit
-ARG BUILDKIT_VERSION=v0.35.1
+ARG BUILDKIT_VERSION=v0.35.2
 # renovate: datasource=docker depName=docker/compose-bin
 ARG COMPOSE_VERSION=v5.8.1
 # renovate: datasource=docker depName=crazymax/undock
