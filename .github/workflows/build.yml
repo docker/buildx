@@ -53,7 +53,7 @@ jobs:
           - latest
           - buildx-stable-1
           # Latest patches of the three newest stable minors, ranked newest first.
-          - v0.35.1 # renovate: buildkit-matrix=0
+          - v0.35.2 # renovate: buildkit-matrix=0
           - v0.34.2 # renovate: buildkit-matrix=1
           - v0.33.1 # renovate: buildkit-matrix=2
         worker:
