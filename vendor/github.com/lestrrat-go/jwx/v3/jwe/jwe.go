@@ -328,6 +328,7 @@ func EncryptStatic(payload, cek []byte, options ...EncryptOption) ([]byte, error
 type decryptContext struct {
 	keyProviders            []KeyProvider
 	keyUsed                 any
+	decryptedRecipient      *Recipient
 	cek                     *[]byte
 	dst                     *Message
 	maxRecipients           int
@@ -351,6 +352,7 @@ func allocDecryptContext() *decryptContext {
 func freeDecryptContext(dc *decryptContext) *decryptContext {
 	dc.keyProviders = dc.keyProviders[:0]
 	dc.keyUsed = nil
+	dc.decryptedRecipient = nil
 	dc.cek = nil
 	dc.dst = nil
 	dc.maxRecipients = 0
@@ -384,6 +386,10 @@ func (dc *decryptContext) ProcessOptions(options []DecryptOption) error {
 		case identKeyUsed{}:
 			if err := option.Value(&dc.keyUsed); err != nil {
 				return fmt.Errorf("jwe.decrypt: WithKeyUsed must be an any: %w", err)
+			}
+		case identDecryptedRecipient{}:
+			if err := option.Value(&dc.decryptedRecipient); err != nil {
+				return fmt.Errorf("jwe.decrypt: WithDecryptedRecipient must be a *jwe.Recipient: %w", err)
 			}
 		case identKey{}:
 			var pair *withKey
@@ -586,6 +592,9 @@ func (dc *decryptContext) DecryptMessage(buf []byte) ([]byte, error) {
 			errs = append(errs, makeRecipientError(err))
 			continue
 		}
+		if dc.decryptedRecipient != nil {
+			*dc.decryptedRecipient = recipient
+		}
 		if dc.dst != nil {
 			*dc.dst = *msg
 			dc.dst.rawProtectedHeaders = nil
@@ -625,8 +634,14 @@ func (dc *decryptContext) tryRecipient(msg *Message, recipient Recipient, protec
 		}
 
 		var sink algKeySink
-		if err := kp.FetchKeys(dc.ctx, &sink, recipient, msg); err != nil {
-			return nil, fmt.Errorf(`key provider %d failed: %w`, i, err)
+		fetchErr := kp.FetchKeys(dc.ctx, &sink, recipient, msg)
+		if err := dc.ctx.Err(); err != nil {
+			return nil, err
+		}
+		if fetchErr != nil {
+			// A later provider may still have the right key, as in jws.Verify.
+			lastError = fmt.Errorf(`key provider %d failed: %w`, i, fetchErr)
+			continue
 		}
 
 		for _, pair := range sink.list {
@@ -657,7 +672,7 @@ func (dc *decryptContext) tryRecipient(msg *Message, recipient Recipient, protec
 			return decrypted, nil
 		}
 	}
-	return nil, fmt.Errorf(`jwe.Decrypt: tried %d keys, but failed to match any of the keys with recipient (last error = %s)`, tried, lastError)
+	return nil, fmt.Errorf(`jwe.Decrypt: tried %d keys, but failed to match any of the keys with recipient (last error = %w)`, tried, lastError)
 }
 
 func (dc *decryptContext) decryptContent(msg *Message, alg jwa.KeyEncryptionAlgorithm, key any, recipient Recipient, protectedHeaders Headers, aad, computedAad []byte) ([]byte, error) {
@@ -864,10 +879,6 @@ func (dc *decryptContext) decryptContent(msg *Message, alg jwa.KeyEncryptionAlgo
 		plaintext = buf
 	}
 
-	if plaintext == nil {
-		return nil, fmt.Errorf(`failed to find matching recipient`)
-	}
-
 	return plaintext, nil
 }
 
@@ -877,6 +888,7 @@ type encryptContext struct {
 	compression         jwa.CompressionAlgorithm
 	format              int
 	pbes2Count          int
+	authenticatedData   []byte
 	builders            []*recipientBuilder
 	protected           Headers
 	legacyHeaderMerging bool
@@ -897,6 +909,7 @@ func freeEncryptContext(ec *encryptContext) *encryptContext {
 	ec.compression = jwa.NoCompress()
 	ec.format = fmtCompact
 	ec.pbes2Count = 0
+	ec.authenticatedData = nil
 	ec.builders = ec.builders[:0]
 	ec.protected = nil
 	return ec
@@ -949,6 +962,12 @@ func (ec *encryptContext) ProcessOptions(options []EncryptOption) error {
 				return err
 			}
 			ec.compression = comp
+		case identAuthenticateData{}:
+			var aad []byte
+			if err := option.Value(&aad); err != nil {
+				return err
+			}
+			ec.authenticatedData = aad
 		case identMergeProtectedHeaders{}:
 			var mp bool
 			if err := option.Value(&mp); err != nil {
@@ -992,6 +1011,10 @@ func (ec *encryptContext) ProcessOptions(options []EncryptOption) error {
 		if ec.format == fmtCompact {
 			return fmt.Errorf(`cannot use compact serialization when multiple recipients exist (check the number of WithKey() argument, or use WithJSON())`)
 		}
+	}
+
+	if len(ec.authenticatedData) > 0 && ec.format == fmtCompact {
+		return fmt.Errorf(`cannot use compact serialization with external authenticated data (use WithJSON())`)
 	}
 
 	if useRawCEK {
@@ -1193,12 +1216,13 @@ func (ec *encryptContext) EncryptMessage(payload []byte, cek []byte) ([]byte, er
 		}
 	}
 
-	aad, err := protected.Encode()
+	protectedAAD, err := protected.Encode()
 	if err != nil {
 		return nil, fmt.Errorf(`failed to base64 encode protected headers: %w`, err)
 	}
 
-	iv, ciphertext, tag, err := contentcrypt.Encrypt(cek, payload, aad)
+	contentAAD := concatAAD(protectedAAD, base64.Encode(ec.authenticatedData))
+	iv, ciphertext, tag, err := contentcrypt.Encrypt(cek, payload, contentAAD)
 	if err != nil {
 		return nil, fmt.Errorf(`failed to encrypt payload: %w`, err)
 	}
@@ -1207,7 +1231,7 @@ func (ec *encryptContext) EncryptMessage(payload []byte, cek []byte) ([]byte, er
 	// pre-encoded headers and raw fields, avoiding the full Message
 	// construction and redundant header re-encoding that Compact() does.
 	if ec.format == fmtCompact {
-		return compactSerialize(aad, recipients[0].EncryptedKey(), iv, ciphertext, tag), nil
+		return compactSerialize(protectedAAD, recipients[0].EncryptedKey(), iv, ciphertext, tag), nil
 	}
 
 	msg := msgPool.Get()
@@ -1227,6 +1251,11 @@ func (ec *encryptContext) EncryptMessage(payload []byte, cek []byte) ([]byte, er
 	}
 	if err := msg.Set(TagKey, tag); err != nil {
 		return nil, fmt.Errorf(`failed to set %s: %w`, TagKey, err)
+	}
+	if len(ec.authenticatedData) > 0 {
+		if err := msg.Set(AuthenticatedDataKey, ec.authenticatedData); err != nil {
+			return nil, fmt.Errorf(`failed to set %s: %w`, AuthenticatedDataKey, err)
+		}
 	}
 
 	switch ec.format {

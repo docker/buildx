@@ -8,90 +8,217 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/tchap/go-patricia/v2/patricia"
-
+	"github.com/open-policy-agent/opa/internal/prefixtrie"
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/topdown/builtins"
+	"github.com/open-policy-agent/opa/v1/topdown/cache"
 	"github.com/open-policy-agent/opa/v1/util"
 )
 
-func builtinAnyPrefixMatch(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) error) error {
-	a, b := operands[0].Value, operands[1].Value
+var (
+	errEmptySearchCharacter = errors.New("empty search character")
+)
 
+// Named inter-query value caches for the tries built over the base strings of
+// strings.any_prefix_match and strings.any_suffix_match, keyed by collection,
+// and for the hashes of the collections matched against once, kept apart so
+// that marking a collection never evicts a trie.
+const (
+	anyPrefixMatchCacheName     = "any_prefix_match"
+	anySuffixMatchCacheName     = "any_suffix_match"
+	anyPrefixMatchSeenCacheName = "any_prefix_match_seen"
+	anySuffixMatchSeenCacheName = "any_suffix_match_seen"
+)
+
+type affixCaches struct {
+	tries, seen string
+}
+
+var (
+	anyPrefixMatchCaches = affixCaches{tries: anyPrefixMatchCacheName, seen: anyPrefixMatchSeenCacheName}
+	anySuffixMatchCaches = affixCaches{tries: anySuffixMatchCacheName, seen: anySuffixMatchSeenCacheName}
+)
+
+func builtinAnyPrefixMatch(bctx BuiltinContext, operands []*ast.Term, iter func(*ast.Term) error) error {
+	found, err := anyAffixMatch(bctx, operands[0].Value, operands[1].Value, anyPrefixMatchCaches, false)
+	if err != nil {
+		return err
+	}
+	return iter(ast.InternedTerm(found))
+}
+
+func builtinAnySuffixMatch(bctx BuiltinContext, operands []*ast.Term, iter func(*ast.Term) error) error {
+	found, err := anyAffixMatch(bctx, operands[0].Value, operands[1].Value, anySuffixMatchCaches, true)
+	if err != nil {
+		return err
+	}
+	return iter(ast.InternedTerm(found))
+}
+
+// affixSeen marks a collection that has been matched against once. The first
+// call to see it again builds the collection's trie, while any others wait.
+type affixSeen struct {
+	once sync.Once
+}
+
+// anyAffixMatch reports whether any string in a starts with (or with suffix set,
+// ends with) any string in base.
+//
+// A collection's trie is built the second time it is seen, so that one built
+// per query (from input, say) never pays for it. Collections are marked by hash,
+// so as not to hold on to them: a collision only builds a trie a call early.
+// Cached tries are shared by concurrent evaluations and never written to.
+func anyAffixMatch(bctx BuiltinContext, a, base ast.Value, caches affixCaches, suffix bool) (bool, error) {
+	match := strings.HasPrefix
+	if suffix {
+		match = strings.HasSuffix
+	}
+
+	// The search strings are checked first, so that their type errors come first.
+	s, single := a.(ast.String)
 	var strs []string
 	switch a := a.(type) {
 	case ast.String:
-		strs = []string{string(a)}
 	case *ast.Array, ast.Set:
 		var err error
-		strs, err = builtins.StringSliceOperand(a, 1)
-		if err != nil {
-			return err
+		if strs, err = builtins.StringSliceOperand(a, 1); err != nil {
+			return false, err
 		}
 	default:
-		return builtins.NewOperandTypeErr(1, a, "string", "set", "array")
+		return false, builtins.NewOperandTypeErr(1, a, "string", "set", "array")
 	}
 
-	var prefixes []string
-	switch b := b.(type) {
+	switch base := base.(type) {
 	case ast.String:
-		prefixes = []string{string(b)}
-	case *ast.Array, ast.Set:
-		var err error
-		prefixes, err = builtins.StringSliceOperand(b, 2)
-		if err != nil {
-			return err
+		if single {
+			return match(string(s), string(base)), nil
 		}
+		return slices.ContainsFunc(strs, func(s string) bool { return match(s, string(base)) }), nil
+	case *ast.Array, ast.Set:
 	default:
-		return builtins.NewOperandTypeErr(2, b, "string", "set", "array")
+		return false, builtins.NewOperandTypeErr(2, base, "string", "set", "array")
 	}
 
-	return iter(ast.InternedTerm(anyStartsWithAny(strs, prefixes)))
+	var tries, seen cache.InterQueryValueCacheBucket
+	if bctx.InterQueryBuiltinValueCache != nil {
+		tries = bctx.InterQueryBuiltinValueCache.GetCache(caches.tries)
+		seen = bctx.InterQueryBuiltinValueCache.GetCache(caches.seen)
+	}
+
+	var key ast.Value
+	var marker *affixSeen
+	if tries != nil && seen != nil {
+		if v, ok := tries.Get(base); ok {
+			if trie, ok := v.(*prefixtrie.Trie[struct{}]); ok {
+				return matchAffixTrie(trie, s, single, strs, suffix), nil
+			}
+		}
+		key = ast.Number(strconv.Itoa(base.Hash()))
+		if v, ok := seen.Get(key); ok {
+			marker, _ = v.(*affixSeen)
+		}
+	}
+
+	if single && marker == nil {
+		// Declined only for a non-string member, reported below.
+		if found, ok := anyStringMatch(string(s), base, match); ok {
+			if key != nil {
+				seen.Insert(key, &affixSeen{})
+			}
+			return found, nil
+		}
+	}
+
+	bases, err := builtins.StringSliceOperand(base, 2)
+	if err != nil {
+		return false, err
+	}
+
+	if marker != nil {
+		var trie *prefixtrie.Trie[struct{}]
+		marker.once.Do(func() {
+			trie = buildAffixTrie(bases, suffix)
+			tries.Insert(base, trie)
+		})
+		if trie == nil {
+			// Built by another call, for this collection or one with the same hash.
+			if v, ok := tries.Get(base); ok {
+				trie, _ = v.(*prefixtrie.Trie[struct{}])
+			}
+		}
+		if trie != nil {
+			return matchAffixTrie(trie, s, single, strs, suffix), nil
+		}
+		// Since evicted, or never built for this collection: built next time.
+	}
+
+	if key != nil {
+		seen.Insert(key, &affixSeen{})
+	}
+
+	if suffix {
+		// Bytes, not runes, so that invalid UTF-8 matches like endswith.
+		return anyStartsWithAny(util.Map(strs, prefixtrie.Reverse), util.Map(bases, prefixtrie.Reverse)), nil
+	}
+	return anyStartsWithAny(strs, bases), nil
 }
 
-func builtinAnySuffixMatch(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) error) error {
-	a, b := operands[0].Value, operands[1].Value
+func buildAffixTrie(bases []string, suffix bool) *prefixtrie.Trie[struct{}] {
+	trie := &prefixtrie.Trie[struct{}]{}
+	for _, b := range bases {
+		if suffix {
+			b = prefixtrie.Reverse(b)
+		}
+		trie.Insert(b)
+	}
+	trie.Compact()
+	return trie
+}
 
-	var strsReversed []string
-	switch a := a.(type) {
-	case ast.String:
-		strsReversed = []string{reverseString(string(a))}
-	case *ast.Array, ast.Set:
-		strs, err := builtins.StringSliceOperand(a, 1)
-		if err != nil {
-			return err
-		}
-		strsReversed = make([]string, len(strs))
-		for i := range strs {
-			strsReversed[i] = reverseString(strs[i])
-		}
-	default:
-		return builtins.NewOperandTypeErr(1, a, "string", "set", "array")
+func matchAffixTrie(trie *prefixtrie.Trie[struct{}], s ast.String, single bool, strs []string, suffix bool) bool {
+	hasAffix := trie.HasPrefixOf
+	if suffix {
+		hasAffix = trie.HasSuffixOf
+	}
+	if single {
+		return hasAffix(string(s))
+	}
+	return slices.ContainsFunc(strs, hasAffix)
+}
+
+// anyStringMatch tests one string against each member of an array or set of
+// strings, without copying them out first. ok is false for any other operand,
+// which is left to the general path to handle or reject.
+func anyStringMatch(s string, b ast.Value, match func(s, affix string) bool) (found, ok bool) {
+	// An array or a set; an object's Until takes keys and values.
+	col, ok := b.(interface {
+		Until(func(*ast.Term) bool) bool
+	})
+	if !ok {
+		return false, false
 	}
 
-	var suffixesReversed []string
-	switch b := b.(type) {
-	case ast.String:
-		suffixesReversed = []string{reverseString(string(b))}
-	case *ast.Array, ast.Set:
-		suffixes, err := builtins.StringSliceOperand(b, 2)
-		if err != nil {
-			return err
-		}
-		suffixesReversed = make([]string, len(suffixes))
-		for i := range suffixes {
-			suffixesReversed[i] = reverseString(suffixes[i])
-		}
-	default:
-		return builtins.NewOperandTypeErr(2, b, "string", "set", "array")
+	// Every member is checked before any is matched, so that a non-string
+	// after a match is still the type error it always was.
+	if col.Until(func(t *ast.Term) bool {
+		_, ok := t.Value.(ast.String)
+		return !ok
+	}) {
+		return false, false
 	}
 
-	return iter(ast.InternedTerm(anyStartsWithAny(strsReversed, suffixesReversed)))
+	col.Until(func(t *ast.Term) bool {
+		found = match(s, string(t.Value.(ast.String)))
+		return found
+	})
+	return found, true
 }
 
 func anyStartsWithAny(strs []string, prefixes []string) bool {
@@ -102,13 +229,12 @@ func anyStartsWithAny(strs []string, prefixes []string) bool {
 		return strings.HasPrefix(strs[0], prefixes[0])
 	}
 
-	trie := patricia.NewTrie()
-	for i := range strs {
-		trie.Insert([]byte(strs[i]), true)
-	}
-
-	for i := range prefixes {
-		if trie.MatchSubtree([]byte(prefixes[i])) {
+	// Strings sharing a prefix sort contiguously, directly after the prefix
+	// itself, so only the first string at or after each prefix needs to be
+	// checked. strs is sorted in place: callers pass slices they own.
+	slices.Sort(strs)
+	for _, prefix := range prefixes {
+		if i, _ := slices.BinarySearch(strs, prefix); i < len(strs) && strings.HasPrefix(strs[i], prefix) {
 			return true
 		}
 	}
@@ -181,7 +307,8 @@ func builtinConcat(bctx BuiltinContext, operands []*ast.Term, iter func(*ast.Ter
 		return iter(term)
 	}
 
-	sb := newSink(ast.Concat.Name, 0, bctx.Cancel)
+	sw := sinkWriterPool.Get().reset(ast.Concat.Name, bctx.Cancel)
+	defer sinkWriterPool.Put(sw.(*sinkW))
 
 	// NOTE(anderseknert):
 	// More or less Go's strings.Join implementation, but where we avoid
@@ -202,13 +329,13 @@ func builtinConcat(bctx BuiltinContext, operands []*ast.Term, iter func(*ast.Ter
 		}
 		sep := string(join)
 		n += len(sep) * (l - 1)
-		sb.Grow(n)
-		if _, err := sb.WriteString(string(b.Elem(0).Value.(ast.String))); err != nil {
+		sw.Grow(n)
+		if _, err := sw.WriteString(string(b.Elem(0).Value.(ast.String))); err != nil {
 			return err
 		}
 		if sep == "" {
 			for i := 1; i < l; i++ {
-				if _, err := sb.WriteString(string(b.Elem(i).Value.(ast.String))); err != nil {
+				if _, err := sw.WriteString(string(b.Elem(i).Value.(ast.String))); err != nil {
 					return err
 				}
 			}
@@ -216,25 +343,25 @@ func builtinConcat(bctx BuiltinContext, operands []*ast.Term, iter func(*ast.Ter
 			// when the separator is a single byte, sb.WriteByte is substantially faster
 			bsep := sep[0]
 			for i := 1; i < l; i++ {
-				if err := sb.WriteByte(bsep); err != nil {
+				if err := sw.WriteByte(bsep); err != nil {
 					return err
 				}
-				if _, err := sb.WriteString(string(b.Elem(i).Value.(ast.String))); err != nil {
+				if _, err := sw.WriteString(string(b.Elem(i).Value.(ast.String))); err != nil {
 					return err
 				}
 			}
 		} else {
 			// for longer separators, there is no such difference between WriteString and Write
 			for i := 1; i < l; i++ {
-				if _, err := sb.WriteString(sep); err != nil {
+				if _, err := sw.WriteString(sep); err != nil {
 					return err
 				}
-				if _, err := sb.WriteString(string(b.Elem(i).Value.(ast.String))); err != nil {
+				if _, err := sw.WriteString(string(b.Elem(i).Value.(ast.String))); err != nil {
 					return err
 				}
 			}
 		}
-		return iter(ast.InternedTerm(sb.String()))
+		return iter(ast.InternedTerm(sw.String()))
 	case ast.Set:
 		for _, v := range b.Slice() {
 			s, ok := v.Value.(ast.String)
@@ -246,18 +373,18 @@ func builtinConcat(bctx BuiltinContext, operands []*ast.Term, iter func(*ast.Ter
 		sep := string(join)
 		l := b.Len()
 		n += len(sep) * (l - 1)
-		sb.Grow(n)
+		sw.Grow(n)
 		for i, v := range b.Slice() {
-			if _, err := sb.WriteString(string(v.Value.(ast.String))); err != nil {
+			if _, err := sw.WriteString(string(v.Value.(ast.String))); err != nil {
 				return err
 			}
 			if i < l-1 {
-				if _, err := sb.WriteString(sep); err != nil {
+				if _, err := sw.WriteString(sep); err != nil {
 					return err
 				}
 			}
 		}
-		return iter(ast.InternedTerm(sb.String()))
+		return iter(ast.InternedTerm(sw.String()))
 	}
 
 	return builtins.NewOperandTypeErr(2, operands[1].Value, "set", "array")
@@ -312,12 +439,12 @@ func builtinIndexOf(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term)
 		return err
 	}
 	if len(string(search)) == 0 {
-		return errors.New("empty search character")
+		return errEmptySearchCharacter
 	}
 
 	if isASCII(string(base)) && isASCII(string(search)) {
-		// this is a false positive in the indexAlloc rule that thinks
-		// we're converting byte arrays to strings
+		// this is a false positive in the indexAlloc rule that thinks we're converting
+		// byte arrays to strings. still a false positive as of 2026-08-19.
 		//nolint:gocritic
 		return iter(ast.InternedTerm(strings.Index(string(base), string(search))))
 	}
@@ -350,7 +477,20 @@ func builtinIndexOfN(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term
 		return err
 	}
 	if len(string(search)) == 0 {
-		return errors.New("empty search character")
+		return errEmptySearchCharacter
+	}
+
+	if isASCII(string(base)) && isASCII(string(search)) {
+		var arr []*ast.Term
+		for offset := 0; ; {
+			i := strings.Index(string(base)[offset:], string(search))
+			if i < 0 {
+				break
+			}
+			arr = append(arr, ast.InternedTerm(offset+i))
+			offset += i + 1
+		}
+		return iter(ast.ArrayTerm(arr...))
 	}
 
 	baseRunes := []rune(string(base))
@@ -372,7 +512,6 @@ func builtinIndexOfN(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term
 }
 
 func builtinSubstring(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) error) error {
-
 	base, err := builtins.StringOperand(operands[0].Value, 1)
 	if err != nil {
 		return err
@@ -412,7 +551,7 @@ func builtinSubstring(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Ter
 			return iter(operands[0])
 		}
 
-		upto := min(len(sbase), startIndex+length)
+		upto := startIndex + min(length, len(sbase)-startIndex) // clamp length first: startIndex+length can overflow
 		return iter(ast.InternedTerm(sbase[startIndex:upto]))
 	}
 
@@ -430,7 +569,7 @@ func builtinSubstring(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Ter
 	if length < 0 {
 		s = string(runes[startIndex:])
 	} else {
-		upto := min(len(runes), startIndex+length)
+		upto := startIndex + min(length, len(runes)-startIndex) // clamp length first: startIndex+length can overflow
 		s = string(runes[startIndex:upto])
 	}
 
@@ -583,24 +722,14 @@ func builtinSplitN(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) 
 			limit = -1
 		}
 		parts := strings.SplitN(text, delim, limit)
-		end := n
-		if end > len(parts) {
-			end = len(parts)
-		}
-		result = make([]*ast.Term, end)
+		result = make([]*ast.Term, min(n, len(parts)))
 		for i := range result {
 			result[i] = ast.InternedTerm(parts[i])
 		}
 	} else {
 		parts := strings.Split(text, delim)
-		start := len(parts) + n
-		if start < 0 {
-			start = 0
-		}
-		result = make([]*ast.Term, len(parts)-start)
-		for i, p := range parts[start:] {
-			result[i] = ast.InternedTerm(p)
-		}
+		start := max(len(parts)+n, 0)
+		result = util.Map(parts[start:], ast.InternedTerm)
 	}
 
 	return iter(ast.ArrayTerm(result...))
@@ -622,17 +751,49 @@ func builtinReplace(bctx BuiltinContext, operands []*ast.Term, iter func(*ast.Te
 		return err
 	}
 
-	sink := newSink(ast.Replace.Name, len(s), bctx.Cancel)
-	replacer := strings.NewReplacer(string(old), string(n))
-	if _, err := replacer.WriteString(sink, string(s)); err != nil {
+	if old != "" && !strings.Contains(string(s), string(old)) {
+		return iter(operands[0])
+	}
+
+	sw := sinkWriterPool.Get().reset(ast.Replace.Name, bctx.Cancel)
+	defer sinkWriterPool.Put(sw.(*sinkW))
+
+	sw.Grow(len(s))
+	if old == "" {
+		// An empty old matches before every byte, as strings.Replacer did.
+		_, err = strings.NewReplacer("", string(n)).WriteString(sw, string(s))
+	} else {
+		err = writeReplaced(sw, string(s), string(old), string(n))
+	}
+	if err != nil {
 		return err
 	}
-	replaced := sink.String()
+	replaced := sw.String()
 	if replaced == string(s) {
 		return iter(operands[0])
 	}
 
 	return iter(ast.InternedTerm(replaced))
+}
+
+// writeReplaced writes s to sw with every old replaced by n, piece by piece so
+// the sink can stop on cancellation. old must not be empty.
+func writeReplaced(sw sinkWriter, s, old, n string) error {
+	for {
+		i := strings.Index(s, old)
+		if i < 0 {
+			break
+		}
+		if _, err := sw.WriteString(s[:i]); err != nil {
+			return err
+		}
+		if _, err := sw.WriteString(n); err != nil {
+			return err
+		}
+		s = s[i+len(old):]
+	}
+	_, err := sw.WriteString(s)
+	return err
 }
 
 func builtinReplaceN(bctx BuiltinContext, operands []*ast.Term, iter func(*ast.Term) error) error {
@@ -661,12 +822,27 @@ func builtinReplaceN(bctx BuiltinContext, operands []*ast.Term, iter func(*ast.T
 		pairs = append(pairs, string(keyVal), string(strVal))
 	}
 
-	sink := newSink(ast.ReplaceN.Name, len(s), bctx.Cancel)
-	replacer := strings.NewReplacer(pairs...)
-	if _, err := replacer.WriteString(sink, string(s)); err != nil {
+	single := len(pairs) == 2 && pairs[0] != ""
+	if single && !strings.Contains(string(s), pairs[0]) {
+		return iter(operands[1])
+	}
+
+	sw := sinkWriterPool.Get().reset(ast.ReplaceN.Name, bctx.Cancel)
+	defer sinkWriterPool.Put(sw.(*sinkW))
+	sw.Grow(len(s))
+
+	if single {
+		if err := writeReplaced(sw, string(s), pairs[0], pairs[1]); err != nil {
+			return err
+		}
+	} else if _, err := strings.NewReplacer(pairs...).WriteString(sw, string(s)); err != nil {
 		return err
 	}
-	return iter(ast.InternedTerm(sink.String()))
+	replaced := sw.String()
+	if replaced == string(s) {
+		return iter(operands[1])
+	}
+	return iter(ast.InternedTerm(replaced))
 }
 
 func builtinTrim(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) error) error {
@@ -793,7 +969,7 @@ func builtinSprintf(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term)
 	// Optimized path for where sprintf is used as a "to_string" function for
 	// a single integer, i.e. sprintf("%d", [x]) where x is an integer.
 	if s == "%d" && a.Len() == 1 {
-		if n, ok := a.Elem(0).Value.(ast.Number); ok {
+		if n, ok := a.Elem(0).Value.(ast.Number); ok && !isFloatNumber(string(n)) {
 			if i, ok := n.Int(); ok {
 				if interned := ast.InternedIntegerString(i); interned != nil {
 					return iter(interned)
@@ -810,23 +986,18 @@ func builtinSprintf(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term)
 		switch v := t.Value.(type) {
 		case ast.Number:
 			ns := string(v)
-			if x, ok := util.Atoi64(ns); ok {
-				args[i] = x
-			} else {
-				if strings.ContainsRune(ns, '.') {
-					if f, ok := v.Float64(); ok {
-						args[i] = f
-						continue
-					} else {
-						args[i] = ns
-					}
+			if isFloatNumber(ns) {
+				if f, ok := v.Float64(); ok {
+					args[i] = f
 				} else {
-					if b, ok := new(big.Int).SetString(ns, 10); ok {
-						args[i] = b
-					} else {
-						args[i] = ns
-					}
+					args[i] = ns
 				}
+			} else if x, ok := util.Atoi64(ns); ok {
+				args[i] = x
+			} else if b, ok := new(big.Int).SetString(ns, 10); ok {
+				args[i] = b
+			} else {
+				args[i] = ns
 			}
 		case ast.String:
 			args[i] = string(v)
@@ -836,6 +1007,15 @@ func builtinSprintf(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term)
 	}
 
 	return iter(ast.InternedTerm(fmt.Sprintf(string(s), args...)))
+}
+
+// isFloatNumber reports whether the textual representation of a number is that
+// of a floating point value, i.e. it has a fraction or an exponent. Since
+// util.Atoi64 parses numbers with only zeros past the decimal point (1.0) as
+// integers, the text, and not the parsed value, decides how a number is
+// formatted by sprintf.
+func isFloatNumber(s string) bool {
+	return strings.ContainsAny(s, ".eE")
 }
 
 func builtinReverse(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) error) error {
@@ -861,13 +1041,27 @@ func reverseString(str string) string {
 	for start := 0; start < size; {
 		r, n := utf8.DecodeRuneInString(str[start:])
 		start += n
+		if r == utf8.RuneError && n == 1 {
+			buf[size-start] = str[start-1]
+			continue
+		}
 		utf8.EncodeRune(buf[size-start:], r)
 	}
 
-	return string(buf)
+	return util.ByteSliceToString(buf)
 }
 
 func init() {
+	defaultCacheEntries, defaultSeenCacheEntries := 10, 1000
+	for _, c := range []affixCaches{anyPrefixMatchCaches, anySuffixMatchCaches} {
+		cache.RegisterDefaultInterQueryBuiltinValueCacheConfig(c.tries, &cache.NamedValueCacheConfig{
+			MaxNumEntries: &defaultCacheEntries,
+		})
+		cache.RegisterDefaultInterQueryBuiltinValueCacheConfig(c.seen, &cache.NamedValueCacheConfig{
+			MaxNumEntries: &defaultSeenCacheEntries,
+		})
+	}
+
 	RegisterBuiltinFunc(ast.FormatInt.Name, builtinFormatInt)
 	RegisterBuiltinFunc(ast.Concat.Name, builtinConcat)
 	RegisterBuiltinFunc(ast.IndexOf.Name, builtinIndexOf)
