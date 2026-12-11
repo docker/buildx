@@ -8,7 +8,9 @@ import (
 	"cmp"
 	"fmt"
 	"math/big"
-	"strings"
+	"slices"
+
+	"github.com/open-policy-agent/opa/v1/util"
 )
 
 // Compare returns an integer indicating whether two AST values are less than,
@@ -104,10 +106,9 @@ func Compare(a, b any) int {
 	case Var:
 		return VarCompare(a, b.(Var))
 	case Ref:
-		return termSliceCompare(a, b.(Ref))
+		return slices.CompareFunc(a, b.(Ref), TermValueCompare)
 	case *Array:
-		b := b.(*Array)
-		return termSliceCompare(a.elems, b.elems)
+		return slices.CompareFunc(a.elems, b.(*Array).elems, TermValueCompare)
 	case *lazyObj:
 		return Compare(a.force(), b)
 	case *object:
@@ -127,7 +128,7 @@ func Compare(a, b any) int {
 		b := b.(*SetComprehension)
 		return a.Compare(b)
 	case Call:
-		return termSliceCompare(a, b.(Call))
+		return slices.CompareFunc(a, b.(Call), TermValueCompare)
 	case *Expr:
 		return a.Compare(b.(*Expr))
 	case *SomeDecl:
@@ -147,7 +148,7 @@ func Compare(a, b any) int {
 	case *Rule:
 		return a.Compare(b.(*Rule))
 	case Args:
-		return termSliceCompare(a, b.(Args))
+		return slices.CompareFunc(a, b.(Args), TermValueCompare)
 	case *Import:
 		return a.Compare(b.(*Import))
 	case *Package:
@@ -244,84 +245,6 @@ func sortOrder(x any) int {
 	panic(fmt.Sprintf("illegal value: %T", x))
 }
 
-func importsCompare(a, b []*Import) int {
-	minLen := min(len(b), len(a))
-	for i := range minLen {
-		if cmp := a[i].Compare(b[i]); cmp != 0 {
-			return cmp
-		}
-	}
-	if len(a) < len(b) {
-		return -1
-	}
-	if len(b) < len(a) {
-		return 1
-	}
-	return 0
-}
-
-func annotationsCompare(a, b []*Annotations) int {
-	minLen := min(len(b), len(a))
-	for i := range minLen {
-		if cmp := a[i].Compare(b[i]); cmp != 0 {
-			return cmp
-		}
-	}
-	if len(a) < len(b) {
-		return -1
-	}
-	if len(b) < len(a) {
-		return 1
-	}
-	return 0
-}
-
-func rulesCompare(a, b []*Rule) int {
-	minLen := min(len(b), len(a))
-	for i := range minLen {
-		if cmp := a[i].Compare(b[i]); cmp != 0 {
-			return cmp
-		}
-	}
-	if len(a) < len(b) {
-		return -1
-	}
-	if len(b) < len(a) {
-		return 1
-	}
-	return 0
-}
-
-func termSliceCompare(a, b []*Term) int {
-	minLen := min(len(b), len(a))
-	for i := range minLen {
-		if cmp := a[i].Value.Compare(b[i].Value); cmp != 0 {
-			return cmp
-		}
-	}
-	if len(a) < len(b) {
-		return -1
-	} else if len(b) < len(a) {
-		return 1
-	}
-	return 0
-}
-
-func withSliceCompare(a, b []*With) int {
-	minLen := min(len(b), len(a))
-	for i := range minLen {
-		if cmp := a[i].Compare(b[i]); cmp != 0 {
-			return cmp
-		}
-	}
-	if len(a) < len(b) {
-		return -1
-	} else if len(b) < len(a) {
-		return 1
-	}
-	return 0
-}
-
 func VarCompare(a, b Var) int {
 	if a == b {
 		return 0
@@ -333,82 +256,74 @@ func VarCompare(a, b Var) int {
 }
 
 func TermValueCompare(a, b *Term) int {
+	if a == b {
+		return 0
+	}
 	return a.Value.Compare(b.Value)
 }
 
 func ValueEqual(a, b Value) bool {
-	switch v := a.(type) {
-	case Null, Boolean, String, Var:
-		return v == b
+	switch av := a.(type) {
+	case Null:
+		_, ok := b.(Null)
+		return ok
+	case Boolean:
+		bv, ok := b.(Boolean)
+		return ok && av == bv
+	case String:
+		bv, ok := b.(String)
+		return ok && av == bv
+	case Var:
+		bv, ok := b.(Var)
+		return ok && av == bv
 	case Number:
-		return v.Equal(b)
+		return av.Equal(b)
 	case Ref:
-		return v.Equal(b)
+		return av.Equal(b)
 	case *Array:
-		return v.Equal(b)
+		return av.Equal(b)
+	case *object:
+		return av.Equal(b)
 	case *Not:
-		return v.Equal(b)
+		return av.Equal(b)
 	case *TemplateString:
-		return v.Equal(b)
+		return av.Equal(b)
 	}
 
 	return a.Compare(b) == 0
 }
 
 func RefCompare(a, b Ref) int {
-	return termSliceCompare(a, b)
+	return slices.CompareFunc(a, b, TermValueCompare)
 }
 
 func RefEqual(a, b Ref) bool {
-	return termSliceEqual(a, b)
+	return slices.EqualFunc(a, b, (*Term).Equal)
 }
 
 func NumberCompare(x, y Number) int {
 	xs, ys := string(x), string(y)
-
-	var xIsF, yIsF bool
-
-	// Treat "1" and "1.0", "1.00", etc as "1"
-	if strings.Contains(xs, ".") {
-		if tx := strings.TrimRight(xs, ".0"); tx != xs {
-			// Still a float after trimming?
-			xIsF = strings.Contains(tx, ".")
-			xs = tx
-		}
-	}
-	if strings.Contains(ys, ".") {
-		if ty := strings.TrimRight(ys, ".0"); ty != ys {
-			yIsF = strings.Contains(ty, ".")
-			ys = ty
-		}
-	}
 	if xs == ys {
 		return 0
 	}
 
 	var xi, yi int64
-	var xf, yf float64
-	var xiOK, yiOK, xfOK, yfOK bool
+	var xiOK, yiOK bool
 
-	if xi, xiOK = x.Int64(); xiOK {
-		if yi, yiOK = y.Int64(); yiOK {
+	if xi, xiOK = util.Atoi64(xs); xiOK {
+		if yi, yiOK = util.Atoi64(ys); yiOK {
 			return cmp.Compare(xi, yi)
 		}
 	}
 
-	if xIsF && yIsF {
-		if xf, xfOK = x.Float64(); xfOK {
-			if yf, yfOK = y.Float64(); yfOK {
-				if xf == yf {
-					return 0
-				}
-				// could still be "equal" depending on precision, so we continue?
-			}
+	if xd, ok := parseDecimal(xs); ok {
+		if yd, ok := parseDecimal(ys); ok {
+			return xd.compare(yd)
 		}
 	}
 
 	var a *big.Rat
-	fa, ok := new(big.Float).SetString(string(x))
+	fa, ok := new(big.Float).SetString(xs)
 	if !ok {
 		panic("illegal value")
 	}
@@ -418,14 +333,14 @@ func NumberCompare(x, y Number) int {
 		}
 	}
 	if a == nil {
-		a, ok = new(big.Rat).SetString(string(x))
+		a, ok = new(big.Rat).SetString(xs)
 		if !ok {
 			panic("illegal value")
 		}
 	}
 
 	var b *big.Rat
-	fb, ok := new(big.Float).SetString(string(y))
+	fb, ok := new(big.Float).SetString(ys)
 	if !ok {
 		panic("illegal value")
 	}
@@ -435,7 +350,7 @@ func NumberCompare(x, y Number) int {
 		}
 	}
 	if b == nil {
-		b, ok = new(big.Rat).SetString(string(y))
+		b, ok = new(big.Rat).SetString(ys)
 		if !ok {
 			panic("illegal value")
 		}
