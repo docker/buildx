@@ -463,6 +463,20 @@ services:
 	require.Equal(t, []string{"nofile=1024:1024"}, c.Targets[1].Ulimits)
 }
 
+func TestComposeExtInvalidPlatforms(t *testing.T) {
+	dt := []byte(`
+services:
+  app:
+    build:
+      context: .
+      x-bake:
+        platforms:
+          unexpected: mapping
+`)
+	_, err := ParseCompose([]composetypes.ConfigFile{{Content: dt}}, nil)
+	require.Error(t, err)
+}
+
 func TestComposeExtDedup(t *testing.T) {
 	dt := []byte(`
 services:
