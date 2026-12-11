@@ -460,7 +460,8 @@ func (p *Project) WithServicesEnabled(names ...string) (*Project, error) {
 	return newProject.WithProfiles(profiles)
 }
 
-// WithoutUnnecessaryResources drops networks/volumes/secrets/configs that are not referenced by active services
+// WithoutUnnecessaryResources drops networks/volumes/secrets/configs that are not referenced by active services,
+// their pre_start hooks or enabled jobs
 // It returns a new Project instance with the changes and keep the original Project unchanged
 func (p *Project) WithoutUnnecessaryResources() *Project {
 	newProject := p.deepCopy()
@@ -469,30 +470,41 @@ func (p *Project) WithoutUnnecessaryResources() *Project {
 	requiredSecrets := map[string]struct{}{}
 	requiredConfigs := map[string]struct{}{}
 	requiredModels := map[string]struct{}{}
-	for _, s := range newProject.Services {
-		for k := range s.Networks {
+	collect := func(c ContainerSpec, build *BuildConfig) {
+		for k := range c.Networks {
 			requiredNetworks[k] = struct{}{}
 		}
-		for _, v := range s.Volumes {
+		for _, v := range c.Volumes {
 			if v.Type != VolumeTypeVolume || v.Source == "" {
 				continue
 			}
 			requiredVolumes[v.Source] = struct{}{}
 		}
-		for _, v := range s.Secrets {
+		for _, v := range c.Secrets {
 			requiredSecrets[v.Source] = struct{}{}
 		}
-		if s.Build != nil {
-			for _, v := range s.Build.Secrets {
+		if build != nil {
+			for _, v := range build.Secrets {
 				requiredSecrets[v.Source] = struct{}{}
 			}
 		}
-		for _, v := range s.Configs {
+		for _, v := range c.Configs {
 			requiredConfigs[v.Source] = struct{}{}
 		}
-		for m := range s.Models {
+		for m := range c.Models {
 			requiredModels[m] = struct{}{}
 		}
+	}
+	// services, their pre_start hooks and the enabled jobs all run
+	// containers, so keep whatever any of them refers to
+	for _, s := range newProject.Services {
+		collect(s.ContainerSpec, s.Build)
+		for _, h := range s.PreStart {
+			collect(h.ContainerSpec, nil)
+		}
+	}
+	for _, j := range newProject.Jobs {
+		collect(j.ContainerSpec, j.Build)
 	}
 
 	networks := Networks{}
@@ -569,22 +581,25 @@ func (p *Project) WithSelectedServices(names []string, options ...DependencyOpti
 		return nil, err
 	}
 
-	// Disable all services which are not explicit target or dependencies
+	// Disable all services which are not explicit target or dependencies, in a single pass over
+	// the copy: going through WithServicesDisabled for each of them would copy the whole project
+	// once per disabled service.
 	enabled := Services{}
 	for name, s := range newProject.Services {
 		if _, ok := set[name]; ok {
 			// remove all dependencies but those implied by explicitly selected services
-			dependencies := s.DependsOn
-			for d := range dependencies {
+			for d := range s.DependsOn {
 				if _, ok := set[d]; !ok {
-					delete(dependencies, d)
+					delete(s.DependsOn, d)
 				}
 			}
-			s.DependsOn = dependencies
 			enabled[name] = s
-		} else {
-			newProject = newProject.WithServicesDisabled(name)
+			continue
 		}
+		if newProject.DisabledServices == nil {
+			newProject.DisabledServices = Services{}
+		}
+		newProject.DisabledServices[name] = s
 	}
 	newProject.Services = enabled
 	return newProject, nil
@@ -633,12 +648,14 @@ func (p *Project) WithSelectedJob(name string, options ...DependencyOption) (*Pr
 	sort.Strings(deps)
 
 	if len(deps) == 0 {
-		// Job has no service dependencies: return project with all services disabled
-		newProject := p.deepCopy()
-		for name := range newProject.Services {
-			newProject = newProject.WithServicesDisabled(name)
+		// Job has no service dependencies: return project with all services disabled, in a single
+		// call as one call per service would copy the project each time
+		names := make([]string, 0, len(p.Services))
+		for name := range p.Services {
+			names = append(names, name)
 		}
-		return newProject, nil
+		sort.Strings(names)
+		return p.WithServicesDisabled(names...), nil
 	}
 
 	return p.WithSelectedServices(deps, options...)
@@ -885,6 +902,9 @@ func (p *Project) MarshalJSON(options ...func(*marshallOptions)) ([]byte, error)
 	}
 	if len(src.Jobs) > 0 {
 		m["jobs"] = src.Jobs
+	}
+	if len(src.Models) > 0 {
+		m["models"] = src.Models
 	}
 	for k, v := range src.Extensions {
 		m[k] = v
