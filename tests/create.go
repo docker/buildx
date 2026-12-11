@@ -27,12 +27,58 @@ func createCmd(sb integration.Sandbox, opts ...cmdOpt) (string, error) {
 }
 
 var createTests = []func(t *testing.T, sb integration.Sandbox){
+	testCreateGPUsNoneNoParallel,
 	testCreateMemoryLimit,
 	testCreateRestartAlways,
 	testCreateCopiesBuildkitdConfigFiles,
 	testCreateRemoteContainer,
 	testCreateWithProvenanceGHA,
 	testCreateCustomImageWithDefaultPolicy,
+}
+
+// Run alone so other tests cannot evict the probe from the daemon's event history.
+func testCreateGPUsNoneNoParallel(t *testing.T, sb integration.Sandbox) {
+	if !isDockerContainerWorker(sb) {
+		t.Skip("only testing with docker-container worker")
+	}
+
+	image := "localhost:1/buildx-test/gpus-none:" + identity.NewID()
+	dt, err := dockerCmd(sb, withArgs("image", "tag", bkimage.DefaultImage, image)).CombinedOutput()
+	require.NoError(t, err, string(dt))
+	t.Cleanup(func() {
+		dt, err := dockerCmd(sb, withArgs("image", "rm", image)).CombinedOutput()
+		require.NoError(t, err, string(dt))
+	})
+
+	out, err := createCmd(sb, withArgs("--driver", "docker-container", "--driver-opt", "image="+image, "--driver-opt", "gpus=none"))
+	require.NoError(t, err, out)
+	builder := strings.TrimSpace(out)
+	t.Cleanup(func() {
+		out, err := rmCmd(sb, withArgs(builder))
+		require.NoError(t, err, out)
+	})
+	out, err = inspectCmd(sb, withArgs(builder, "--bootstrap"))
+	require.NoError(t, err, out)
+
+	name := driver.BuilderName(builder) + "0"
+	dt, err = dockerCmd(sb, withArgs("container", "inspect", "--format", "{{len .HostConfig.DeviceRequests}} {{.State.StartedAt}}", name)).CombinedOutput()
+	require.NoError(t, err, string(dt))
+	count, startedAt, ok := strings.Cut(strings.TrimSpace(string(dt)), " ")
+	require.True(t, ok)
+	require.Equal(t, "0", count)
+
+	// A failed GPU probe can still create a container on a GPU-free worker.
+	// Only the builder itself should have been created from this image.
+	dt, err = dockerCmd(sb, withArgs("events",
+		"--since", "1",
+		"--until", startedAt,
+		"--filter", "type=container",
+		"--filter", "event=create",
+		"--filter", "image="+image,
+		"--format", "{{.Actor.Attributes.name}}",
+	)).CombinedOutput()
+	require.NoError(t, err, string(dt))
+	require.Equal(t, name, strings.TrimSpace(string(dt)))
 }
 
 func testCreateMemoryLimit(t *testing.T, sb integration.Sandbox) {
