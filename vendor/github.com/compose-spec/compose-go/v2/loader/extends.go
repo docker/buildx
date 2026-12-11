@@ -96,6 +96,10 @@ func applyServiceExtends(ctx context.Context, section, name string, services map
 	var (
 		base      any
 		processor = post
+		// entries are the entries ref is looked up in: the ones of this file or
+		// of extends.file. The merged entry is written back to services, the
+		// entries of the file declaring name.
+		entries = services
 	)
 
 	if file != nil {
@@ -103,7 +107,7 @@ func applyServiceExtends(ctx context.Context, section, name string, services map
 		if !ok {
 			return nil, fmt.Errorf("extends.%s.file must be a string", name)
 		}
-		services, processor, err = getExtendsBaseFromFile(ctx, section, name, ref, filename, refFilename, opts, tracker)
+		entries, processor, err = getExtendsBaseFromFile(ctx, section, name, ref, filename, refFilename, opts, tracker)
 		if err != nil {
 			return nil, err
 		}
@@ -127,7 +131,7 @@ func applyServiceExtends(ctx context.Context, section, name string, services map
 	}
 
 	// recursively apply `extends`
-	base, err = applyServiceExtends(ctx, section, ref, services, opts, tracker, processor)
+	base, err = applyServiceExtends(ctx, section, ref, entries, opts, tracker, processor)
 	if err != nil {
 		return nil, err
 	}
@@ -160,9 +164,10 @@ type extendsCacheKey struct{}
 
 // extendsRef identifies an extends.file base within an extends cache scope.
 type extendsRef struct {
-	path       string
-	workingDir string
-	section    string
+	path string
+	// pathBase is the directory the paths of the file are resolved against
+	pathBase string
+	section  string
 }
 
 type extendsBase struct {
@@ -200,26 +205,26 @@ func getExtendsBaseFromFile(
 		if err != nil {
 			return nil, nil, err
 		}
-		relworkingdir := loader.Dir(refPath)
+		pathBase := loader.Dir(refPath)
 
 		cache := extendsCache(ctx)
-		cacheKey := extendsRef{path: local, workingDir: relworkingdir, section: section}
+		cacheKey := extendsRef{path: local, pathBase: pathBase, section: section}
 		base, hit := cache[cacheKey]
-		if hit {
-			// hand out a copy: resolving an extends chain writes merged
-			// services back into this map (see applyServiceExtends)
-			base.services = deepClone(base.services).(map[string]any)
-		} else {
-			base, err = loadExtendsBase(ctx, section, name, local, relworkingdir, opts, ct)
+		if !hit {
+			base, err = loadExtendsBase(ctx, section, name, local, pathBase, opts, ct)
 			if err != nil {
 				return nil, nil, err
 			}
 			if cache != nil {
-				cache[cacheKey] = extendsBase{
-					services:  deepClone(base.services).(map[string]any),
-					processor: base.processor,
-				}
+				cache[cacheKey] = base
 			}
+		}
+		if cache != nil {
+			// the cached services are shared by every entry extending this
+			// file, and resolving an extends chain writes merged entries back
+			// into the map handed out (see applyServiceExtends): hand out a
+			// copy, of the only entries that chain reads
+			base.services = cloneReachable(base.services, ref)
 		}
 
 		if _, ok := base.services[ref]; !ok {
@@ -238,12 +243,14 @@ func getExtendsBaseFromFile(
 	return nil, nil, fmt.Errorf("cannot read %s", refPath)
 }
 
-func loadExtendsBase(ctx context.Context, section, name, local, relworkingdir string, opts *Options, ct *cycleTracker) (extendsBase, error) {
+// loadExtendsBase loads the base file of an extends.file: local is the local
+// file serving the reference, read from its own directory, and pathBase the
+// directory the paths of its model are resolved against (see ResourceLoader.Dir),
+// which is relative to the directory of the extending file when possible.
+func loadExtendsBase(ctx context.Context, section, name, local, pathBase string, opts *Options, ct *cycleTracker) (extendsBase, error) {
 	extendsOpts := opts.clone()
 	// replace localResourceLoader with a new flavour, using extended file base path
-	extendsOpts.ResourceLoaders = append(opts.RemoteResourceLoaders(), localResourceLoader{
-		WorkingDir: filepath.Dir(local),
-	})
+	extendsOpts.ResourceLoaders = append(opts.RemoteResourceLoaders(), newLocalResourceLoader(filepath.Dir(local)))
 	extendsOpts.ResolvePaths = false // we do relative path resolution after file has been loaded
 	extendsOpts.SkipNormalization = true
 	extendsOpts.SkipConsistencyCheck = true
@@ -252,7 +259,7 @@ func loadExtendsBase(ctx context.Context, section, name, local, relworkingdir st
 	extendsOpts.SkipValidation = true // we validate the merge result
 	extendsOpts.SkipDefaultValues = true
 	source, processor, err := loadYamlFile(ctx, types.ConfigFile{Filename: local},
-		extendsOpts, relworkingdir, nil, ct, map[string]any{}, nil)
+		extendsOpts, pathBase, nil, ct, map[string]any{}, nil)
 	if err != nil {
 		return extendsBase{}, err
 	}
@@ -269,7 +276,7 @@ func loadExtendsBase(ctx context.Context, section, name, local, relworkingdir st
 	for _, loader := range opts.RemoteResourceLoaders() {
 		remotes = append(remotes, loader.Accept)
 	}
-	err = paths.ResolveRelativePaths(source, relworkingdir, remotes)
+	err = paths.ResolveRelativePaths(source, pathBase, remotes)
 	if err != nil {
 		return extendsBase{}, err
 	}
@@ -294,4 +301,42 @@ func deepClone(value any) any {
 	default:
 		return value
 	}
+}
+
+// cloneReachable returns a deep copy of the entry ref of services and of the
+// entries it extends, directly or not, within the same file: the ones
+// applyServiceExtends reads and writes to resolve ref. The other entries are
+// left out, as copying a whole file for each entry extending it is quadratic.
+// An entry extending a file leaves this one: the chain goes on in the copy of
+// that file.
+func cloneReachable(services map[string]any, ref string) map[string]any {
+	reachable := map[string]any{}
+	for name := ref; name != ""; {
+		if _, done := reachable[name]; done {
+			break // extends cycle, reported when resolving the chain
+		}
+		entry, ok := services[name]
+		if !ok {
+			break // dangling extends, reported when resolving the chain
+		}
+		reachable[name] = deepClone(entry)
+		name = sameFileExtends(entry)
+	}
+	return reachable
+}
+
+// sameFileExtends returns the name of the entry the given one extends in the
+// same file, or "" when it extends none or one of another file.
+func sameFileExtends(entry any) string {
+	m, _ := entry.(map[string]any)
+	switch extends := m["extends"].(type) {
+	case string:
+		return extends
+	case map[string]any:
+		if extends["file"] == nil {
+			name, _ := extends["service"].(string)
+			return name
+		}
+	}
+	return ""
 }
