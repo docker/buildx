@@ -455,8 +455,11 @@ func (t *Target) composeExtTarget(exts map[string]any) error {
 		return nil
 	}
 
-	yb, _ := yaml.Marshal(ext)
-	if err := yaml.Unmarshal(yb, &xb); err != nil {
+	yb, err := yaml.Dump(ext)
+	if err != nil {
+		return err
+	}
+	if err := yaml.Load(yb, &xb); err != nil {
 		return err
 	}
 
