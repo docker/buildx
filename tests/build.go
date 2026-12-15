@@ -77,6 +77,7 @@ var buildTests = []func(t *testing.T, sb integration.Sandbox){
 	testBuildBuildArgNoKey,
 	testBuildBuildKitSyntaxEmpty,
 	testBuildLabelNoKey,
+	testBuildLocalCacheRoundTrip,
 	testBuildCacheExportNotSupported,
 	testBuildOCIExportNotSupported,
 	testBuildMultiPlatform,
@@ -1027,6 +1028,44 @@ func testBuildLabelNoKey(t *testing.T, sb integration.Sandbox) {
 	out, err := cmd.CombinedOutput()
 	require.Error(t, err, string(out))
 	require.Equal(t, `ERROR: invalid key-value pair "=TEST_STRING": empty key`, strings.TrimSpace(string(out)))
+}
+
+func testBuildLocalCacheRoundTrip(t *testing.T, sb integration.Sandbox) {
+	if isMobyWorker(sb) {
+		t.Skip("cache export requires the containerd image store on the docker driver")
+	}
+
+	// The synthetic marker can change without changing the RUN cache key.
+	dir := tmpdir(t, fstest.CreateFile("Dockerfile", []byte(`
+FROM busybox AS build
+RUN --mount=type=secret,id=marker,required=true cp /run/secrets/marker /marker
+FROM scratch
+COPY --from=build /marker /marker
+`), 0o600))
+	cache := t.TempDir()
+	build := func(marker string, flags ...string) string {
+		t.Helper()
+		outDir := t.TempDir()
+		out, err := buildCmd(sb, withEnv("MARKER="+marker), withArgs(flags...),
+			withArgs("--secret=id=marker,env=MARKER", "--output=type=local,dest="+outDir, dir))
+		require.NoError(t, err, out)
+		dt, err := os.ReadFile(filepath.Join(outDir, "marker"))
+		require.NoError(t, err)
+		return string(dt)
+	}
+
+	// Clear only this sandbox's internal cache between builds.
+	prune := func() {
+		t.Helper()
+		out, err := buildxCmd(sb, withArgs("prune", "--force")).CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+
+	require.Equal(t, "first", build("first", "--cache-to=type=local,dest="+cache))
+	prune()
+	require.Equal(t, "second", build("second"))
+	prune()
+	require.Equal(t, "first", build("second", "--cache-from=type=local,src="+cache))
 }
 
 func testBuildCacheExportNotSupported(t *testing.T, sb integration.Sandbox) {
