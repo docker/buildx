@@ -199,6 +199,7 @@ func (r *nodeResolver) resolve(ctx context.Context, ps []ocispecs.Platform, pw p
 
 	perfect := true
 	nodeIdxs := make([]int, 0)
+	var nodes []*ResolvedNode
 	for _, p := range ps {
 		idx := r.get(p, matcher, additional)
 		if idx == -1 {
@@ -206,26 +207,19 @@ func (r *nodeResolver) resolve(ctx context.Context, ps []ocispecs.Platform, pw p
 			perfect = false
 		}
 		nodeIdxs = append(nodeIdxs, idx)
+		nodes = append(nodes, &ResolvedNode{
+			resolver:    r,
+			driverIndex: idx,
+			platforms:   []ocispecs.Platform{p},
+		})
 	}
 
-	var nodes []*ResolvedNode
 	if len(nodeIdxs) == 0 {
 		nodes = append(nodes, &ResolvedNode{
 			resolver:    r,
 			driverIndex: 0,
 		})
 		nodeIdxs = append(nodeIdxs, 0)
-	} else {
-		for i, idx := range nodeIdxs {
-			node := &ResolvedNode{
-				resolver:    r,
-				driverIndex: idx,
-			}
-			if len(ps) > 0 {
-				node.platforms = []ocispecs.Platform{ps[i]}
-			}
-			nodes = append(nodes, node)
-		}
 	}
 
 	nodes = recombineNodes(nodes)

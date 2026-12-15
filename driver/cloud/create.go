@@ -175,7 +175,7 @@ func getBuilderInstances(ctx context.Context, builderGroup, hubHost, token strin
 	if err != nil {
 		return nil, err
 	}
-	endpointURL, err := url.JoinPath(hubHost, "v2", "cloud-builds", "accounts", namespace, "builder-groups", group, "instances")
+	endpointURL, err := url.JoinPath(hubHost, "v2", "cloud-builds", "accounts", url.PathEscape(namespace), "builder-groups", url.PathEscape(group), "instances")
 	if err != nil {
 		return nil, errors.Wrap(err, "create get instances URL")
 	}
