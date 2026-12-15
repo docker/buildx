@@ -85,6 +85,26 @@ func TestListIgnoresInvalidInstanceNames(t *testing.T) {
 	require.FileExists(t, stray)
 }
 
+func TestListWithInvalidLastActivity(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, err := New(confutil.NewConfig(nil, confutil.WithDir(dir)))
+	require.NoError(t, err)
+	txn, release, err := s.Txn()
+	require.NoError(t, err)
+	defer release()
+
+	require.NoError(t, txn.Save(&NodeGroup{Name: "first"}))
+	require.NoError(t, txn.Save(&NodeGroup{Name: "second"}))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, activityDir, "first"), []byte("invalid"), 0600))
+	groups, err := txn.List()
+	require.NoError(t, err)
+	require.Len(t, groups, 2)
+	require.Equal(t, "first", groups[0].Name)
+	require.True(t, groups[0].LastActivity.IsZero())
+	require.False(t, groups[1].LastActivity.IsZero())
+}
+
 func TestNodeManagement(t *testing.T) {
 	t.Parallel()
 	tmpdir, err := os.MkdirTemp("", "buildx-store")
