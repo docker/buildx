@@ -116,7 +116,7 @@ func TestGetBuilderInstances(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/v2/cloud-builds/accounts/org/builder-groups/builder/instances", r.URL.Path)
+		assert.Equal(t, "/v2/cloud-builds/accounts/org%252Fteam/builder-groups/builder%252Ftest/instances", r.URL.EscapedPath())
 		assert.Equal(t, "Bearer token", r.Header.Get("Authorization"))
 
 		err := json.NewEncoder(w).Encode(struct {
@@ -132,7 +132,7 @@ func TestGetBuilderInstances(t *testing.T) {
 	}))
 	defer server.Close()
 
-	builders, err := getBuilderInstances(t.Context(), "org/builder", server.URL+"/", "token")
+	builders, err := getBuilderInstances(t.Context(), "org%2Fteam/builder%2Ftest", server.URL+"/", "token")
 	require.NoError(t, err)
 	require.Len(t, builders, 1)
 	assert.Equal(t, "linux-amd64", builders[0].Name)
