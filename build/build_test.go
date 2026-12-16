@@ -8,7 +8,9 @@ import (
 
 	"github.com/docker/buildx/builder"
 	"github.com/docker/buildx/driver"
+	"github.com/docker/buildx/util/imagetools"
 	"github.com/moby/buildkit/client"
+	"github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -105,18 +107,53 @@ func TestPrepareMultiDriverExportsForEveryNode(t *testing.T) {
 
 	var pushNames string
 	var insecurePush bool
+	var pushByDigest bool
 	for _, so := range solveOpts {
-		require.NoError(t, prepareMultiDriverExports(so, &pushNames, &insecurePush))
+		require.NoError(t, prepareMultiDriverExports(so, &pushNames, &insecurePush, &pushByDigest))
 	}
 
 	require.Equal(t, taggedName, pushNames)
 	require.True(t, insecurePush)
+	require.False(t, pushByDigest)
 	for _, so := range solveOpts {
 		require.Equal(t, "registry.example.com/user/app", so.Exports[0].Attrs["name"])
 		require.Equal(t, "true", so.Exports[0].Attrs["push-by-digest"])
 		require.Equal(t, secondaryName, so.Exports[1].Attrs["name"])
 		require.NotContains(t, so.Exports[1].Attrs, "push-by-digest")
 	}
+}
+
+func TestPrepareMultiDriverExportsPushByDigest(t *testing.T) {
+	so := &client.SolveOpt{
+		Exports: []client.ExportEntry{
+			{
+				Type: "image",
+				Attrs: map[string]string{
+					"name":           "registry.example.com/user/app",
+					"push":           "true",
+					"push-by-digest": "true",
+				},
+			},
+		},
+	}
+
+	var pushNames string
+	var insecurePush bool
+	var pushByDigest bool
+	require.NoError(t, prepareMultiDriverExports(so, &pushNames, &insecurePush, &pushByDigest))
+
+	require.True(t, pushByDigest)
+	require.Equal(t, "registry.example.com/user/app", pushNames)
+	require.Equal(t, "registry.example.com/user/app", so.Exports[0].Attrs["name"])
+	require.Equal(t, "true", so.Exports[0].Attrs["push-by-digest"])
+
+	loc, err := imagetools.ParseRepositoryLocation(pushNames)
+	require.NoError(t, err)
+	require.Empty(t, loc.Tag())
+
+	withDigest, err := loc.WithDigest(digest.FromString("index"))
+	require.NoError(t, err)
+	require.NotContains(t, withDigest.String(), ":latest")
 }
 
 func TestWarnOnNoOutput(t *testing.T) {
