@@ -130,8 +130,7 @@ func (mr *localSourceTransferMetricRecorder) Record(ss *client.SolveStatus) {
 			mr.State[v.Digest] = state
 		}
 
-		if v.Started != nil && v.Completed != nil {
-			dur := float64(v.Completed.Sub(*v.Started)) / float64(time.Millisecond)
+		if dur, ok := timeDifferenceMs(v.Completed, v.Started); ok {
 			mr.Duration.Add(context.Background(), dur,
 				metric.WithAttributeSet(mr.BaseAttributes),
 				metric.WithAttributeSet(state.Attributes),
@@ -236,7 +235,7 @@ func (mr *imageSourceMetricRecorder) Record(ss *client.SolveStatus) {
 		}
 
 		if status.Name == "extracting" {
-			dur := float64(status.Completed.Sub(*status.Started)) / float64(time.Millisecond)
+			dur, _ := timeDifferenceMs(status.Completed, status.Started)
 			mr.ExtractDuration.Add(context.Background(), dur,
 				metric.WithAttributeSet(mr.BaseAttributes),
 			)
@@ -250,7 +249,7 @@ func (mr *imageSourceMetricRecorder) Record(ss *client.SolveStatus) {
 
 		if strings.HasPrefix(status.ID, "sha256:") {
 			// Signals a transfer. Record the duration and the size.
-			dur := float64(status.Completed.Sub(*status.Started)) / float64(time.Millisecond)
+			dur, _ := timeDifferenceMs(status.Completed, status.Started)
 			mr.TransferDuration.Add(context.Background(), dur,
 				metric.WithAttributeSet(mr.BaseAttributes),
 			)
@@ -291,7 +290,7 @@ func (mr *execMetricRecorder) Record(ss *client.SolveStatus) {
 			continue
 		}
 
-		dur := float64(v.Completed.Sub(*v.Started)) / float64(time.Millisecond)
+		dur, _ := timeDifferenceMs(v.Completed, v.Started)
 		mr.Duration.Add(context.Background(), dur, metric.WithAttributeSet(mr.Attributes))
 	}
 }
@@ -331,7 +330,7 @@ func (mr *exportImageMetricRecorder) Record(ss *client.SolveStatus) {
 			continue
 		}
 
-		dur := float64(v.Completed.Sub(*v.Started)) / float64(time.Millisecond)
+		dur, _ := timeDifferenceMs(v.Completed, v.Started)
 		mr.Duration.Add(context.Background(), dur,
 			metric.WithAttributeSet(mr.Attributes),
 			metric.WithAttributes(
@@ -488,4 +487,16 @@ func (mr *lintMetricRecorder) Record(ss *client.SolveStatus) {
 			),
 		)
 	}
+}
+
+func timeDifferenceMs(completed, started *time.Time) (float64, bool) {
+	if started == nil || completed == nil {
+		return 0, false
+	}
+
+	dur := float64(completed.Sub(*started)) / float64(time.Millisecond)
+	if dur < 0.0 {
+		dur = 0.0
+	}
+	return dur, true
 }
