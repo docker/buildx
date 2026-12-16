@@ -81,7 +81,7 @@ type (
 		// Attributes holds the attributes specific to this context transfer.
 		Attributes attribute.Set
 
-		// LastTransferSize contains the last byte count for the transfer.
+		// LastTransferSize is the highest cumulative byte count recorded for this vertex.
 		LastTransferSize int64
 	}
 	localSourceTransferMetricRecorder struct {
@@ -147,6 +147,7 @@ func (mr *localSourceTransferMetricRecorder) Record(ss *client.SolveStatus) {
 		if strings.HasPrefix(status.Name, "transferring") {
 			diff := status.Current - state.LastTransferSize
 			if diff > 0 {
+				state.LastTransferSize = status.Current
 				mr.TransferSize.Add(context.Background(), diff,
 					metric.WithAttributeSet(mr.BaseAttributes),
 					metric.WithAttributeSet(state.Attributes),
