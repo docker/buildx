@@ -5,7 +5,7 @@ go 1.26.11
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/Microsoft/go-winio v0.6.4
-	github.com/ProtonMail/go-crypto v1.4.1
+	github.com/ProtonMail/go-crypto v1.5.2
 	github.com/aws/aws-sdk-go-v2/config v1.33.13
 	github.com/compose-spec/compose-go/v2 v2.18.0
 	github.com/containerd/console v1.0.5
