@@ -47,6 +47,36 @@ func ParseLocation(s string) (*Location, error) {
 	}, nil
 }
 
+// ParseRepositoryLocation parses a registry name without adding the default
+// latest tag. Push-by-digest uses this so the index is stored by digest only.
+func ParseRepositoryLocation(s string) (*Location, error) {
+	if ref, ok, err := ocilayout.Parse(s); ok {
+		if err != nil {
+			return nil, err
+		}
+		return &Location{
+			kind:     LocationKindOCILayout,
+			original: s,
+			oci:      ref,
+		}, nil
+	}
+
+	ref, err := reference.ParseNormalizedNamed(s)
+	if err != nil {
+		return nil, err
+	}
+	// Drop tag or digest so a later WithDigest push cannot move a tag.
+	named, err := reference.ParseNormalizedNamed(ref.Name())
+	if err != nil {
+		return nil, err
+	}
+	return &Location{
+		kind:     LocationKindRegistry,
+		original: named.String(),
+		named:    named,
+	}, nil
+}
+
 func (l *Location) String() string {
 	if l == nil {
 		return ""
