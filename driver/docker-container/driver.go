@@ -46,7 +46,7 @@ type Driver struct {
 	factory driver.Factory
 
 	// if you add fields, remember to update docs:
-	// https://github.com/docker/docs/blob/main/content/build/drivers/docker-container.md
+	// https://github.com/docker/docs/blob/main/content/manuals/build/builders/drivers/docker-container.md
 	netMode             string
 	image               string
 	allowUntrustedImage bool
