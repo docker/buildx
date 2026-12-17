@@ -961,7 +961,7 @@ func loadInputs(ctx context.Context, d *driver.DriverHandle, inp *Inputs, cfg *c
 			}
 		}
 	case osutil.IsLocalDir(inp.ContextPath):
-		if err := setLocalContextMount("context", inp.ContextPath, cfg, target); err != nil {
+		if err := setLocalContextMount("context", inp.ContextPath, cfg, pw, target); err != nil {
 			return nil, err
 		}
 		contextDir = inp.ContextPath
@@ -1141,7 +1141,7 @@ func loadInputs(ctx context.Context, d *driver.DriverHandle, inp *Inputs, cfg *c
 		if k == "context" || k == "dockerfile" {
 			localName = "_" + k // underscore to avoid collisions
 		}
-		if err := setLocalContextMount(localName, v.Path, cfg, target); err != nil {
+		if err := setLocalContextMount(localName, v.Path, cfg, pw, target); err != nil {
 			return nil, err
 		}
 		target.FrontendAttrs["context:"+k] = "local:" + localName
@@ -1237,7 +1237,7 @@ func setLocalMount(name, dir string, so *client.SolveOpt) error {
 	return nil
 }
 
-func setLocalContextMount(name, dir string, cfg *confutil.Config, so *client.SolveOpt) error {
+func setLocalContextMount(name, dir string, cfg *confutil.Config, pw progress.Writer, so *client.SolveOpt) error {
 	if err := setLocalMount(name, dir, so); err != nil {
 		return err
 	}
@@ -1273,20 +1273,30 @@ func setLocalContextMount(name, dir string, cfg *confutil.Config, so *client.Sol
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	excludes := patterns
 	if err == nil && (info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
-		patterns = append(patterns, "!"+dockerui.DefaultDockerignoreName)
+		excludes = append(excludes, "!"+dockerui.DefaultDockerignoreName)
 	}
 
 	mount := so.LocalMounts[name].(*fsMount)
 	filtered, err := fsutil.NewFilterFS(mount.FS, &fsutil.FilterOpt{
-		ExcludePatterns: patterns,
+		ExcludePatterns: excludes,
 	})
 	if err != nil {
 		return errors.Wrapf(err, "failed to parse global ignore file %s", filename)
 	}
 	mount.FS = filtered
-	mount.patterns = patterns
-	return nil
+	mount.patterns = excludes
+
+	if pw == nil {
+		return nil
+	}
+	return progress.Wrap(fmt.Sprintf("[internal] load global .dockerignore for %s from %s", name, filename), pw.Write, func(l progress.SubLogger) error {
+		for _, pattern := range patterns {
+			l.Log(1, []byte(pattern+"\n"))
+		}
+		return nil
+	})
 }
 
 func createTempDockerfile(r io.Reader, multiReader *SyncMultiReader) (string, error) {

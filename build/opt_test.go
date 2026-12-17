@@ -282,10 +282,20 @@ func TestGlobalDockerignore(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".dockerignore"), []byte(".idea/*\n!.idea/keep\n.dockerignore\n*.txt\n*.pem\n!secret.pem\n"), 0o644))
+	filename := filepath.Join(configDir, ".dockerignore")
+	require.NoError(t, os.WriteFile(filename, []byte("# local files\n.idea/*\n!.idea/keep\n.dockerignore\n*.txt\n*.pem\n!secret.pem\n"), 0o644))
 
 	so := &client.SolveOpt{}
-	require.NoError(t, setLocalContextMount("context", contextDir, confutil.NewConfig(nil, confutil.WithDir(configDir)), so))
+	pw := &captureProgressWriter{}
+	require.NoError(t, setLocalContextMount("context", contextDir, confutil.NewConfig(nil, confutil.WithDir(configDir)), pw, so))
+	var logs []string
+	for _, status := range pw.Statuses() {
+		for _, log := range status.Logs {
+			logs = append(logs, string(log.Data))
+		}
+	}
+	require.Equal(t, []string{".idea/*\n", "!.idea/keep\n", ".dockerignore\n", "*.txt\n", "*.pem\n", "!secret.pem\n"}, logs)
+
 	// The global filter keeps the ignore file available for the frontend.
 	f, err := so.LocalMounts["context"].Open(".dockerignore")
 	require.NoError(t, err)
@@ -312,7 +322,9 @@ func TestGlobalDockerignore(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 
 	// A missing global file leaves local mounts unchanged.
-	require.NoError(t, setLocalContextMount("other", contextDir, confutil.NewConfig(nil, confutil.WithDir(t.TempDir())), so))
+	pw = &captureProgressWriter{}
+	require.NoError(t, setLocalContextMount("other", contextDir, confutil.NewConfig(nil, confutil.WithDir(t.TempDir())), pw, so))
+	require.Empty(t, pw.Statuses())
 	f, err = so.LocalMounts["other"].Open(".idea/state")
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
@@ -322,7 +334,7 @@ func TestGlobalDockerignoreInvalidPattern(t *testing.T) {
 	t.Setenv(noGlobalDockerignoreEnv, "false")
 	configDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".dockerignore"), []byte("[\n"), 0o644))
-	err := setLocalContextMount("context", t.TempDir(), confutil.NewConfig(nil, confutil.WithDir(configDir)), &client.SolveOpt{})
+	err := setLocalContextMount("context", t.TempDir(), confutil.NewConfig(nil, confutil.WithDir(configDir)), nil, &client.SolveOpt{})
 	require.ErrorContains(t, err, "failed to parse global ignore file")
 }
 
@@ -333,18 +345,20 @@ func TestGlobalDockerignoreOptOut(t *testing.T) {
 	filename := filepath.Join(configDir, ".dockerignore")
 	require.NoError(t, os.WriteFile(filename, []byte("[\n"), 0o644))
 
+	pw := &captureProgressWriter{}
 	t.Setenv(noGlobalDockerignoreEnv, "1")
-	require.NoError(t, setLocalContextMount("context", contextDir, cfg, &client.SolveOpt{}))
+	require.NoError(t, setLocalContextMount("context", contextDir, cfg, pw, &client.SolveOpt{}))
 	require.NoError(t, os.Unsetenv(noGlobalDockerignoreEnv))
-	require.ErrorContains(t, setLocalContextMount("context", contextDir, cfg, &client.SolveOpt{}), "failed to parse global ignore file")
+	require.ErrorContains(t, setLocalContextMount("context", contextDir, cfg, pw, &client.SolveOpt{}), "failed to parse global ignore file")
 
 	t.Setenv(noGlobalDockerignoreEnv, "invalid")
-	err := setLocalContextMount("context", contextDir, cfg, &client.SolveOpt{})
+	err := setLocalContextMount("context", contextDir, cfg, pw, &client.SolveOpt{})
 	require.ErrorContains(t, err, "invalid "+noGlobalDockerignoreEnv)
 
 	t.Setenv(noGlobalDockerignoreEnv, "0")
 	require.NoError(t, os.WriteFile(filename, []byte("# no rules\n"), 0o644))
-	require.NoError(t, setLocalContextMount("context", contextDir, cfg, &client.SolveOpt{}))
+	require.NoError(t, setLocalContextMount("context", contextDir, cfg, pw, &client.SolveOpt{}))
+	require.Empty(t, pw.Statuses())
 }
 
 func TestLoadInputsGlobalDockerignore(t *testing.T) {

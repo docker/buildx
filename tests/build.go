@@ -131,24 +131,28 @@ func testBuildGlobalDockerignore(t *testing.T, sb integration.Sandbox) {
 	require.NoError(t, os.WriteFile(globalIgnore, []byte(".idea\n*.txt\n.dockerignore\n"), 0o600))
 	t.Cleanup(func() { _ = os.Remove(globalIgnore) })
 
-	build := func(disabled string) string {
+	build := func(disabled string) (string, string) {
 		t.Helper()
 		dest := t.TempDir()
 		out, err := buildCmd(sb, withEnv("BUILDX_NO_GLOBAL_DOCKERIGNORE="+disabled), withArgs(
+			"--progress=plain",
 			"--build-context", "extra="+namedDir,
 			"--output=type=local,dest="+dest,
 			contextDir,
 		))
 		require.NoError(t, err, out)
-		return dest
+		return dest, out
 	}
 
-	dest := build("1")
+	dest, out := build("1")
+	require.NotContains(t, out, "load global .dockerignore")
 	require.FileExists(t, filepath.Join(dest, "main/drop.txt"))
 	require.FileExists(t, filepath.Join(dest, "named/drop.txt"))
 	require.NoFileExists(t, filepath.Join(dest, "main/repo-only.bin"))
 
-	dest = build("0")
+	dest, out = build("0")
+	require.Contains(t, out, "[internal] load global .dockerignore for context from "+globalIgnore)
+	require.Contains(t, out, "[internal] load global .dockerignore for extra from "+globalIgnore)
 	for path, want := range map[string]string{
 		"main/keep.bin":  "main",
 		"named/keep.bin": "named",
