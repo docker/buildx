@@ -78,6 +78,7 @@ var buildTests = []func(t *testing.T, sb integration.Sandbox){
 	testBuildBuildKitSyntaxEmpty,
 	testBuildLabelNoKey,
 	testBuildCacheExportNotSupported,
+	testBuildNoCacheFilter,
 	testBuildOCIExportNotSupported,
 	testBuildMultiPlatform,
 	testBuildTargetPlatformOSVersion,
@@ -1027,6 +1028,41 @@ func testBuildLabelNoKey(t *testing.T, sb integration.Sandbox) {
 	out, err := cmd.CombinedOutput()
 	require.Error(t, err, string(out))
 	require.Equal(t, `ERROR: invalid key-value pair "=TEST_STRING": empty key`, strings.TrimSpace(string(out)))
+}
+
+func testBuildNoCacheFilter(t *testing.T, sb integration.Sandbox) {
+	dockerfile := []byte(`
+FROM busybox:latest AS cached
+RUN --mount=type=secret,id=marker,required=true cp /run/secrets/marker /cached
+
+FROM busybox:latest AS refresh
+RUN --mount=type=secret,id=marker,required=true cp /run/secrets/marker /refresh
+
+FROM scratch
+COPY --from=cached /cached /
+COPY --from=refresh /refresh /
+`)
+	dir := tmpdir(t, fstest.CreateFile("Dockerfile", dockerfile, 0o600))
+	build := func(marker, cacheFlag string) string {
+		t.Helper()
+		dest := t.TempDir()
+		out, err := buildCmd(sb, withEnv("MARKER="+marker), withArgs(
+			cacheFlag, "--secret=id=marker,env=MARKER", "--output=type=local,dest="+dest, dir,
+		))
+		require.NoError(t, err, out)
+		return dest
+	}
+
+	// Secret contents do not affect the cache key, so the marker tells us which RUN executed.
+	build("first", "--no-cache")
+	dest := build("second", "--no-cache-filter=refresh")
+
+	cached, err := os.ReadFile(filepath.Join(dest, "cached"))
+	require.NoError(t, err)
+	require.Equal(t, "first", string(cached))
+	refreshed, err := os.ReadFile(filepath.Join(dest, "refresh"))
+	require.NoError(t, err)
+	require.Equal(t, "second", string(refreshed))
 }
 
 func testBuildCacheExportNotSupported(t *testing.T, sb integration.Sandbox) {
