@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +35,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tonistiigi/fsutil"
 )
 
 type exporterTestDriver struct {
@@ -259,6 +262,130 @@ func TestGitAdviceContexts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGlobalDockerignore(t *testing.T) {
+	t.Setenv(noGlobalDockerignoreEnv, "0")
+	contextDir := t.TempDir()
+	configDir := t.TempDir()
+	for name, content := range map[string]string{
+		"keep.txt":      "keep",
+		"keep.bin":      "keep",
+		"drop.txt":      "drop",
+		"secret.pem":    "secret",
+		".dockerignore": "*.log\n",
+		"debug.log":     "log",
+		".idea/state":   "editor",
+		".idea/keep":    "editor",
+	} {
+		path := filepath.Join(contextDir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	}
+	filename := filepath.Join(configDir, ".dockerignore")
+	require.NoError(t, os.WriteFile(filename, []byte("# local files\n.idea/*\n!.idea/keep\n.dockerignore\n*.txt\n*.pem\n!secret.pem\n"), 0o644))
+
+	so := &client.SolveOpt{}
+	pw := &captureProgressWriter{}
+	require.NoError(t, setLocalContextMount("context", contextDir, confutil.NewConfig(nil, confutil.WithDir(configDir)), pw, so))
+	var logs []string
+	for _, status := range pw.Statuses() {
+		for _, log := range status.Logs {
+			logs = append(logs, string(log.Data))
+		}
+	}
+	require.Equal(t, []string{".idea/*\n", "!.idea/keep\n", ".dockerignore\n", "*.txt\n", "*.pem\n", "!secret.pem\n"}, logs)
+
+	// The global filter keeps the ignore file available for the frontend.
+	f, err := so.LocalMounts["context"].Open(".dockerignore")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	opt := &fsutil.FilterOpt{ExcludePatterns: []string{"!keep.txt", "secret.pem", ".dockerignore"}}
+	filtered, err := fsutil.NewFilterFS(so.LocalMounts["context"], opt)
+	require.NoError(t, err)
+	for _, name := range []string{"keep.bin", "debug.log", ".idea/keep"} {
+		f, err := filtered.Open(name)
+		require.NoError(t, err, name)
+		_, err = io.ReadAll(f)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+	}
+	_, err = filtered.Open(".idea/state")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = filtered.Open("drop.txt")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = filtered.Open("keep.txt")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = filtered.Open("secret.pem")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = filtered.Open(".dockerignore")
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	// A missing global file leaves local mounts unchanged.
+	pw = &captureProgressWriter{}
+	require.NoError(t, setLocalContextMount("other", contextDir, confutil.NewConfig(nil, confutil.WithDir(t.TempDir())), pw, so))
+	require.Empty(t, pw.Statuses())
+	f, err = so.LocalMounts["other"].Open(".idea/state")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+}
+
+func TestGlobalDockerignoreInvalidPattern(t *testing.T) {
+	t.Setenv(noGlobalDockerignoreEnv, "false")
+	configDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".dockerignore"), []byte("[\n"), 0o644))
+	err := setLocalContextMount("context", t.TempDir(), confutil.NewConfig(nil, confutil.WithDir(configDir)), nil, &client.SolveOpt{})
+	require.ErrorContains(t, err, "failed to parse global ignore file")
+}
+
+func TestGlobalDockerignoreOptOut(t *testing.T) {
+	configDir := t.TempDir()
+	cfg := confutil.NewConfig(nil, confutil.WithDir(configDir))
+	contextDir := t.TempDir()
+	filename := filepath.Join(configDir, ".dockerignore")
+	require.NoError(t, os.WriteFile(filename, []byte("[\n"), 0o644))
+
+	pw := &captureProgressWriter{}
+	t.Setenv(noGlobalDockerignoreEnv, "1")
+	require.NoError(t, setLocalContextMount("context", contextDir, cfg, pw, &client.SolveOpt{}))
+	require.NoError(t, os.Unsetenv(noGlobalDockerignoreEnv))
+	require.ErrorContains(t, setLocalContextMount("context", contextDir, cfg, pw, &client.SolveOpt{}), "failed to parse global ignore file")
+
+	t.Setenv(noGlobalDockerignoreEnv, "invalid")
+	err := setLocalContextMount("context", contextDir, cfg, pw, &client.SolveOpt{})
+	require.ErrorContains(t, err, "invalid "+noGlobalDockerignoreEnv)
+
+	t.Setenv(noGlobalDockerignoreEnv, "0")
+	require.NoError(t, os.WriteFile(filename, []byte("# no rules\n"), 0o644))
+	require.NoError(t, setLocalContextMount("context", contextDir, cfg, pw, &client.SolveOpt{}))
+	require.Empty(t, pw.Statuses())
+}
+
+func TestLoadInputsGlobalDockerignore(t *testing.T) {
+	t.Setenv(noGlobalDockerignoreEnv, "0")
+	contextDir := t.TempDir()
+	namedDir := t.TempDir()
+	configDir := t.TempDir()
+	for _, dir := range []string{contextDir, namedDir} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "local.txt"), []byte("local"), 0o644))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(contextDir, "Containerfile"), []byte("FROM scratch\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".dockerignore"), []byte("local.txt\n"), 0o644))
+
+	so := &client.SolveOpt{FrontendAttrs: map[string]string{}}
+	inp := &Inputs{ContextPath: contextDir, DockerfilePath: filepath.Join(contextDir, "Containerfile"), NamedContexts: map[string]NamedContext{
+		"source": {Path: namedDir},
+	}}
+	release, err := loadInputs(context.Background(), nil, inp, confutil.NewConfig(nil, confutil.WithDir(configDir)), testProgressWriter{}, so)
+	require.NoError(t, err)
+	t.Cleanup(release)
+	for _, name := range []string{"context", "source"} {
+		_, err = so.LocalMounts[name].Open("local.txt")
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
+	f, err := so.LocalMounts["dockerfile"].Open("local.txt")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
 }
 
 func TestCacheOptions_DerivedVars(t *testing.T) {
@@ -524,7 +651,7 @@ func TestLoadInputsOCILayoutNamedContext(t *testing.T) {
 				},
 			}
 
-			release, err := loadInputs(context.Background(), nil, inp, testProgressWriter{}, target)
+			release, err := loadInputs(context.Background(), nil, inp, nil, testProgressWriter{}, target)
 			require.NoError(t, err)
 			require.NotNil(t, release)
 			t.Cleanup(release)
