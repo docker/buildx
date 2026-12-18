@@ -35,9 +35,10 @@ package topdown
 // This file was forked from https://github.com/gorilla/mux/commit/eac83ba2c004bb75
 
 import (
-	"bytes"
 	"fmt"
 	"regexp"
+	"regexp/syntax"
+	"strings"
 )
 
 // delimiterIndices returns the first level delimiter indices from a string.
@@ -67,6 +68,45 @@ func delimiterIndices(s string, delimiterStart, delimiterEnd byte) ([]int, error
 	return idxs, nil
 }
 
+// generateRegexTemplate creates and returns the pattern string compiled by
+// compileRegexTemplate().
+func generateRegexTemplate(tpl string, delimiterStart, delimiterEnd byte) (string, error) {
+	// Check if it is well-formed.
+	idxs, errBraces := delimiterIndices(tpl, delimiterStart, delimiterEnd)
+	if errBraces != nil {
+		return "", errBraces
+	}
+	var pattern strings.Builder
+	pattern.WriteByte('^')
+
+	var end int
+	for i := 0; i < len(idxs); i += 2 {
+		// Set all values we are interested in.
+		raw := tpl[end:idxs[i]]
+		end = idxs[i+1]
+		patt := tpl[idxs[i]+1 : end-1]
+
+		// Each variable pattern must be a valid regular expression on its own.
+		// Only parse it to validate: compiling it would be wasted work, as just
+		// the full pattern below is used for matching.
+		if _, err := syntax.Parse("^"+patt+"$", syntax.Perl); err != nil {
+			return "", err
+		}
+
+		// Build the regexp pattern.
+		pattern.WriteString(regexp.QuoteMeta(raw))
+		pattern.WriteByte('(')
+		pattern.WriteString(patt)
+		pattern.WriteByte(')')
+	}
+
+	// Add the remaining.
+	pattern.WriteString(regexp.QuoteMeta(tpl[end:]))
+	pattern.WriteByte('$')
+
+	return pattern.String(), nil
+}
+
 // compileRegexTemplate parses a template and returns a Regexp.
 //
 // You can define your own delimiters. It is e.g. common to use curly braces {} but I recommend using characters
@@ -76,47 +116,11 @@ func delimiterIndices(s string, delimiterStart, delimiterEnd byte) ([]int, error
 //	// if err != nil ...
 //	reg.MatchString("foo:bar.baz:123")
 func compileRegexTemplate(tpl string, delimiterStart, delimiterEnd byte) (*regexp.Regexp, error) {
-	// Check if it is well-formed.
-	idxs, errBraces := delimiterIndices(tpl, delimiterStart, delimiterEnd)
-	if errBraces != nil {
-		return nil, errBraces
+	pattern, err := generateRegexTemplate(tpl, delimiterStart, delimiterEnd)
+	if err != nil {
+		return nil, err
 	}
-	varsR := make([]*regexp.Regexp, len(idxs)/2)
-	pattern := bytes.NewBufferString("")
-
-	// WriteByte's error value is always nil for bytes.Buffer, no need to check it.
-	pattern.WriteByte('^')
-
-	var end int
-	var err error
-	for i := 0; i < len(idxs); i += 2 {
-		// Set all values we are interested in.
-		raw := tpl[end:idxs[i]]
-		end = idxs[i+1]
-		patt := tpl[idxs[i]+1 : end-1]
-		// Build the regexp pattern.
-		varIdx := i / 2
-		fmt.Fprintf(pattern, "%s(%s)", regexp.QuoteMeta(raw), patt)
-		varsR[varIdx], err = regexp.Compile(fmt.Sprintf("^%s$", patt))
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// Add the remaining.
-	raw := tpl[end:]
-
-	// WriteString's error value is always nil for bytes.Buffer, no need to check it.
-	pattern.WriteString(regexp.QuoteMeta(raw))
-
-	// WriteByte's error value is always nil for bytes.Buffer, no need to check it.
-	pattern.WriteByte('$')
 
 	// Compile full regexp.
-	reg, errCompile := regexp.Compile(pattern.String())
-	if errCompile != nil {
-		return nil, errCompile
-	}
-
-	return reg, nil
+	return regexp.Compile(pattern)
 }
