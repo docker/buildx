@@ -5,10 +5,13 @@
 package topdown
 
 import (
+	"math"
 	"math/big"
+	"slices"
 
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/topdown/builtins"
+	"github.com/open-policy-agent/opa/v1/util"
 )
 
 func builtinCount(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) error) error {
@@ -63,37 +66,50 @@ func exactIntAccumulate(a termIterable, init int64, op func(z, x, y *big.Int) *b
 	return builtins.IntToNumber(acc), true
 }
 
+// addInt returns x+y, reporting false if the sum overflows an int so the caller
+// can fall back to exact big.Int accumulation instead of wrapping silently.
+func addInt(x, y int) (int, bool) {
+	if (y > 0 && x > math.MaxInt-y) || (y < 0 && x < math.MinInt-y) {
+		return 0, false
+	}
+	return x + y, true
+}
+
 func builtinSum(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) error) error {
 	switch a := operands[0].Value.(type) {
 	case *ast.Array:
 		// Fast path for arrays of integers
 		is := 0
-		nonInts := a.Until(func(x *ast.Term) bool {
+		bail := a.Until(func(x *ast.Term) bool {
 			if n, ok := x.Value.(ast.Number); ok {
 				if i, ok := n.Int(); ok {
-					is += i
-					return false
+					if s, ok := addInt(is, i); ok {
+						is = s
+						return false
+					}
 				}
 			}
 			return true
 		})
-		if !nonInts {
+		if !bail {
 			return iter(ast.InternedTerm(is))
 		}
 
-		// Non-integer values found, so we need to sum as floats.
+		// A non-integer element, or an integer sum that would overflow the
+		// machine int: accumulate on exact big.Ints, falling back to floats for
+		// genuinely non-integer input.
 		if n, ok := exactIntAccumulate(a, 0, (*big.Int).Add); ok {
 			return iter(ast.NewTerm(n))
 		}
 
-		sum := big.NewFloat(0)
+		sum := new(big.Float)
 		tmp := new(big.Float)
 		err := a.Iter(func(x *ast.Term) error {
 			n, ok := x.Value.(ast.Number)
 			if !ok {
 				return builtins.NewOperandElementErr(1, a, x.Value, "number")
 			}
-			sum = new(big.Float).Add(sum, builtins.NumberToFloatInto(tmp, n))
+			sum = sum.Add(sum, builtins.NumberToFloatInto(tmp, n))
 			return nil
 		})
 		if err != nil {
@@ -103,16 +119,20 @@ func builtinSum(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) err
 	case ast.Set:
 		// Fast path for sets of integers
 		is := 0
-		nonInts := a.Until(func(x *ast.Term) bool {
-			if n, ok := x.Value.(ast.Number); ok {
+		bail := false
+		for _, term := range a.Slice() {
+			if n, ok := term.Value.(ast.Number); ok {
 				if i, ok := n.Int(); ok {
-					is += i
-					return false
+					if s, ok := addInt(is, i); ok {
+						is = s
+						continue
+					}
 				}
 			}
-			return true
-		})
-		if !nonInts {
+			bail = true
+			break
+		}
+		if !bail {
 			return iter(ast.InternedTerm(is))
 		}
 
@@ -120,18 +140,15 @@ func builtinSum(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) err
 			return iter(ast.NewTerm(n))
 		}
 
-		sum := big.NewFloat(0)
+		sum := new(big.Float)
 		tmp := new(big.Float)
-		err := a.Iter(func(x *ast.Term) error {
-			n, ok := x.Value.(ast.Number)
+
+		for _, term := range a.Slice() {
+			n, ok := term.Value.(ast.Number)
 			if !ok {
-				return builtins.NewOperandElementErr(1, a, x.Value, "number")
+				return builtins.NewOperandElementErr(1, a, term.Value, "number")
 			}
-			sum = new(big.Float).Add(sum, builtins.NumberToFloatInto(tmp, n))
-			return nil
-		})
-		if err != nil {
-			return err
+			sum = sum.Add(sum, builtins.NumberToFloatInto(tmp, n))
 		}
 		return iter(ast.NewTerm(builtins.FloatToNumber(sum)))
 	}
@@ -152,7 +169,7 @@ func builtinProduct(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term)
 			if !ok {
 				return builtins.NewOperandElementErr(1, a, x.Value, "number")
 			}
-			product = new(big.Float).Mul(product, builtins.NumberToFloatInto(tmp, n))
+			product = product.Mul(product, builtins.NumberToFloatInto(tmp, n))
 			return nil
 		})
 		if err != nil {
@@ -171,7 +188,7 @@ func builtinProduct(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term)
 			if !ok {
 				return builtins.NewOperandElementErr(1, a, x.Value, "number")
 			}
-			product = new(big.Float).Mul(product, builtins.NumberToFloatInto(tmp, n))
+			product = product.Mul(product, builtins.NumberToFloatInto(tmp, n))
 			return nil
 		})
 		if err != nil {
@@ -188,27 +205,18 @@ func builtinMax(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) err
 		if a.Len() == 0 {
 			return nil
 		}
-		max := ast.InternedNullTerm.Value
-		a.Foreach(func(x *ast.Term) {
-			if ast.Compare(max, x.Value) <= 0 {
-				max = x.Value
+		max, maxIndex := a.Elem(0).Value, 0
+		for i := 1; i < a.Len(); i++ {
+			if val := a.Elem(i).Value; max.Compare(val) <= 0 {
+				max, maxIndex = val, i
 			}
-		})
-		return iter(ast.NewTerm(max))
+		}
+		return iter(a.Elem(maxIndex))
 	case ast.Set:
 		if a.Len() == 0 {
 			return nil
 		}
-		max, err := a.Reduce(ast.InternedNullTerm, func(max *ast.Term, elem *ast.Term) (*ast.Term, error) {
-			if ast.Compare(max, elem) <= 0 {
-				return elem, nil
-			}
-			return max, nil
-		})
-		if err != nil {
-			return err
-		}
-		return iter(max)
+		return iter(slices.MaxFunc(a.Slice(), ast.TermValueCompare))
 	}
 
 	return builtins.NewOperandTypeErr(1, operands[0].Value, "set", "array")
@@ -220,34 +228,18 @@ func builtinMin(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) err
 		if a.Len() == 0 {
 			return nil
 		}
-		min := a.Elem(0).Value
-		a.Foreach(func(x *ast.Term) {
-			if ast.Compare(min, x.Value) >= 0 {
-				min = x.Value
+		min, minIndex := a.Elem(0).Value, 0
+		for i := 1; i < a.Len(); i++ {
+			if val := a.Elem(i).Value; min.Compare(val) >= 0 {
+				min, minIndex = val, i
 			}
-		})
-		return iter(ast.NewTerm(min))
+		}
+		return iter(a.Elem(minIndex))
 	case ast.Set:
 		if a.Len() == 0 {
 			return nil
 		}
-		min, err := a.Reduce(ast.InternedNullTerm, func(min *ast.Term, elem *ast.Term) (*ast.Term, error) {
-			// The null term is considered to be less than any other term,
-			// so in order for min of a set to make sense, we need to check
-			// for it.
-			if min.Value.Compare(ast.InternedNullValue) == 0 {
-				return elem, nil
-			}
-
-			if ast.Compare(min, elem) >= 0 {
-				return elem, nil
-			}
-			return min, nil
-		})
-		if err != nil {
-			return err
-		}
-		return iter(min)
+		return iter(slices.MinFunc(a.Slice(), ast.TermValueCompare))
 	}
 
 	return builtins.NewOperandTypeErr(1, operands[0].Value, "set", "array")
@@ -266,16 +258,7 @@ func builtinSort(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) er
 func builtinAll(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) error) error {
 	switch val := operands[0].Value.(type) {
 	case ast.Set:
-		res := true
-		match := ast.InternedTerm(true)
-		val.Until(func(term *ast.Term) bool {
-			if !match.Equal(term) {
-				res = false
-				return true
-			}
-			return false
-		})
-		return iter(ast.InternedTerm(res))
+		return iter(ast.InternedTerm(util.Every(val.Slice(), ast.InternedBooleanTrue.Equal)))
 	case *ast.Array:
 		res := true
 		match := ast.InternedTerm(true)
@@ -320,9 +303,14 @@ func builtinMember(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term) 
 	case *ast.Array:
 		return iter(ast.InternedTerm(c.Until(operands[0].Equal)))
 	case ast.Object:
-		return iter(ast.InternedTerm(c.Until(func(_, v *ast.Term) bool {
-			return operands[0].Equal(v)
-		})))
+		ki := ast.BorrowKeysIterator(c)
+		defer ast.ReturnKeysIterator(ki)
+
+		for k, more := ki.Next(); more; k, more = ki.Next() {
+			if operands[0].Equal(c.Get(k)) {
+				return iter(ast.InternedTerm(true))
+			}
+		}
 	}
 	return iter(ast.InternedTerm(false))
 }

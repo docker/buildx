@@ -529,6 +529,11 @@
       "Minor": 25,
       "Patch": 0
     },
+    "json.pointer_escape": {
+      "Major": 1,
+      "Minor": 23,
+      "Patch": 0
+    },
     "json.remove": {
       "Major": 0,
       "Minor": 18,
@@ -1053,6 +1058,16 @@
       "Minor": 59,
       "Patch": 0
     },
+    "rego_v2": {
+      "Major": 1,
+      "Minor": 22,
+      "Patch": 0
+    },
+    "rego_v2_import": {
+      "Major": 1,
+      "Minor": 22,
+      "Patch": 0
+    },
     "rule_head_ref_string_prefixes": {
       "Major": 0,
       "Minor": 46,
@@ -1070,6 +1085,11 @@
     }
   },
   "keywords": {
+    "and": {
+      "Major": 1,
+      "Minor": 20,
+      "Patch": 0
+    },
     "contains": {
       "Major": 0,
       "Minor": 42,
@@ -1093,6 +1113,11 @@
     "not": {
       "Major": 1,
       "Minor": 17,
+      "Patch": 0
+    },
+    "or": {
+      "Major": 1,
+      "Minor": 20,
       "Patch": 0
     }
   }

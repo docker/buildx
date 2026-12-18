@@ -2,6 +2,7 @@
 // Use of this source code is governed by an Apache2
 // license that can be found in the LICENSE file.
 
+//nolint:revive
 package ast
 
 import (
@@ -12,7 +13,7 @@ import (
 
 // Builtins is the registry of built-in functions supported by OPA.
 // Call RegisterBuiltin to add a new built-in.
-var Builtins []*Builtin
+var Builtins = make([]*Builtin, 0, len(DefaultBuiltins))
 
 // RegisterBuiltin adds a new built-in function to the registry.
 // NOTE: The underlying map storing built-ins is **not** thread-safe,
@@ -196,6 +197,7 @@ var DefaultBuiltins = [...]*Builtin{
 	JSONFilter,
 	JSONRemove,
 	JSONPatch,
+	JSONPointerEscape,
 
 	// Tokens
 	JWTDecode,
@@ -328,7 +330,7 @@ var DefaultBuiltins = [...]*Builtin{
 
 // BuiltinMap provides a convenient mapping of built-in names to
 // built-in definitions.
-var BuiltinMap map[string]*Builtin
+var BuiltinMap = make(map[string]*Builtin, len(DefaultBuiltins))
 
 // Deprecated: Builtins can now be directly annotated with the
 // Nondeterministic property, and when set to true, will be ignored
@@ -941,18 +943,20 @@ var ArrayReverse = &Builtin{
 var conversions = category("conversions")
 
 var ToNumber = &Builtin{
-	Name:        "to_number",
-	Description: "Converts a string, bool, or number value to a number: Strings are converted to numbers using `strconv.Atoi`, Boolean `false` is converted to 0 and `true` is converted to 1.",
+	Name: "to_number",
+	Description: "Converts value of type string, null or boolean to number. Numeric strings converts to the " +
+		"corresponding number when possible. Null and boolean `false` converts to 0 and boolean `true` to 1. " +
+		"Numbers are returned without conversion.",
 	Decl: types.NewFunction(
 		types.Args(
-			types.Named("x", types.NewAny(
+			types.Named("value", types.NewAny(
 				types.N,
 				types.S,
 				types.B,
 				types.Nl,
 			)).Description("value to convert"),
 		),
-		types.Named("num", types.N).Description("the numeric representation of `x`"),
+		types.Named("num", types.N).Description("the numeric representation of `value`"),
 	),
 	Categories:  conversions,
 	CanSkipBctx: true,
@@ -1002,7 +1006,7 @@ var RegexFindAllStringSubmatch = &Builtin{
 
 var RegexTemplateMatch = &Builtin{
 	Name:        "regex.template_match",
-	Description: "Matches a string against a pattern, where there pattern may be glob-like",
+	Description: "Matches a string against a pattern, where the pattern may be glob-like",
 	Decl: types.NewFunction(
 		types.Args(
 			types.Named("template", types.S).Description("template expression containing `0..n` regular expressions"),
@@ -1712,6 +1716,21 @@ var JSONPatch = &Builtin{
 			)).Description("the JSON patches to apply"),
 		),
 		types.Named("output", types.A).Description("result obtained after consecutively applying all patch operations in `patches`"),
+	),
+	Categories:  objectCat,
+	CanSkipBctx: true,
+}
+
+var JSONPointerEscape = &Builtin{
+	Name: "json.pointer_escape",
+	Description: "Escapes a string so it can be used as one reference token of a JSON Pointer, as defined in RFC6901. " +
+		"The characters `~` and `/` are replaced with `~0` and `~1`. " +
+		"For example: `json.pointer_escape(\"a/b~c\")` results in `\"a~1b~0c\"`.",
+	Decl: types.NewFunction(
+		types.Args(
+			types.Named("token", types.S).Description("the string to escape"),
+		),
+		types.Named("output", types.S).Description("`token` with `~` and `/` escaped"),
 	),
 	Categories:  objectCat,
 	CanSkipBctx: true,
@@ -3123,8 +3142,12 @@ var JSONSchemaVerify = &Builtin{
 		}, nil)).
 			Description("`output` is of the form `[valid, error]`. If the schema is valid, then `valid` is `true`, and `error` is `null`. Otherwise, `valid` is `false` and `error` is a string describing the error."),
 	),
-	Categories:  objectCat,
-	CanSkipBctx: true,
+	Categories: objectCat,
+	// `$ref`s are dereferenced at evaluation time, so the result depends on what those URLs serve.
+	Nondeterministic: true,
+	// Needs the BuiltinContext to read the allow_net capability, which
+	// restricts the hosts that remote `$ref`s may be fetched from.
+	CanSkipBctx: false,
 }
 
 // JSONMatchSchema returns empty array if the document matches the JSON schema,
@@ -3155,8 +3178,10 @@ var JSONMatchSchema = &Builtin{
 		}, nil)).
 			Description("`output` is of the form `[match, errors]`. If the document is valid given the schema, then `match` is `true`, and `errors` is an empty array. Otherwise, `match` is `false` and `errors` is an array of objects describing the error(s)."),
 	),
-	Categories:  objectCat,
-	CanSkipBctx: false,
+	Categories: objectCat,
+	// `$ref`s are dereferenced at evaluation time, so the result depends on what those URLs serve.
+	Nondeterministic: true,
+	CanSkipBctx:      false,
 }
 
 /**
@@ -3676,12 +3701,8 @@ func (b *Builtin) IsNondeterministic() bool {
 func (b *Builtin) Expr(operands ...*Term) *Expr {
 	ts := make([]*Term, len(operands)+1)
 	ts[0] = NewTerm(b.Ref())
-	for i := range operands {
-		ts[i+1] = operands[i]
-	}
-	return &Expr{
-		Terms: ts,
-	}
+	copy(ts[1:], operands)
+	return &Expr{Terms: ts}
 }
 
 // Call creates a new term for the built-in with the given operands.
@@ -3720,8 +3741,7 @@ func (b *Builtin) NeedsBuiltInContext() bool {
 }
 
 func init() {
-	BuiltinMap = map[string]*Builtin{}
-	for _, b := range &DefaultBuiltins {
+	for _, b := range &DefaultBuiltins { // & to avoid copying
 		RegisterBuiltin(b)
 	}
 }

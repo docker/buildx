@@ -37,7 +37,7 @@ func parseNumBytesError(msg string) error {
 }
 
 func errBytesUnitNotRecognized(unit string) error {
-	return parseNumBytesError(fmt.Sprintf("byte unit %s not recognized", unit))
+	return parseNumBytesError("byte unit " + unit + " not recognized")
 }
 
 var (
@@ -116,9 +116,7 @@ func builtinNumBytes(_ BuiltinContext, operands []*ast.Term, iter func(*ast.Term
 
 // Makes the string lower case and removes quotation marks
 func formatString(s ast.String) string {
-	str := string(s)
-	lower := strings.ToLower(str)
-	return strings.ReplaceAll(lower, "\"", "")
+	return strings.ReplaceAll(strings.ToLower(string(s)), "\"", "")
 }
 
 // Splits the string into a number string à la "10" or "10.2" and a unit
@@ -162,15 +160,20 @@ func extractNumAndUnit(s string) (string, string, error) {
 		}
 	}
 
-	if firstNonNumIdx == -1 { // only digits, '.', or valid scientific notation
-		return s, "", nil
-	}
+	num, unit := s, ""
 	if firstNonNumIdx == 0 { // only units (starts with non-digit)
 		return "", s, nil
 	}
+	if firstNonNumIdx > 0 {
+		num, unit = s[:firstNonNumIdx], s[firstNonNumIdx:]
+	}
 
-	// Return the number and the rest as the unit
-	return s[:firstNonNumIdx], s[firstNonNumIdx:], nil
+	// Check before big.Rat/big.Float expands e.g. "1e999999" to a plain decimal.
+	if !ast.NumberInRange(num) {
+		return "", "", errors.New("exponent too large")
+	}
+
+	return num, unit, nil
 }
 
 func init() {

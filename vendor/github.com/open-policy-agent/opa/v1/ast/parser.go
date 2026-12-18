@@ -10,12 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"maps"
-	"math/big"
 	"net/url"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -29,36 +28,27 @@ import (
 	"github.com/open-policy-agent/opa/v1/util"
 )
 
-// DefaultMaxParsingRecursionDepth is the default maximum recursion
-// depth for the parser
-const DefaultMaxParsingRecursionDepth = 100000
+const (
+	// DefaultMaxParsingRecursionDepth is the default maximum recursion depth for the parser
+	DefaultMaxParsingRecursionDepth = 100000
+)
 
-// ErrMaxParsingRecursionDepthExceeded is returned when the parser
-// recursion exceeds the maximum allowed depth
-var ErrMaxParsingRecursionDepthExceeded = errors.New("max parsing recursion depth exceeded")
-
-var RegoV1CompatibleRef = Ref{VarTerm("rego"), InternedTerm("v1")}
-
-// RegoVersion defines the Rego syntax requirements for a module.
-type RegoVersion int
-
-const DefaultRegoVersion = RegoV1
+type ruleHeadKeyword uint8
 
 const (
-	RegoUndefined RegoVersion = iota
-	// RegoV0 is the default, original Rego syntax.
-	RegoV0
-	// RegoV0CompatV1 requires modules to comply with both the RegoV0 and RegoV1 syntax (as when 'rego.v1' is imported in a module).
-	// Shortly, RegoV1 compatibility is required, but 'rego.v1' or 'future.keywords' must also be imported.
-	RegoV0CompatV1
-	// RegoV1 is the Rego syntax enforced by OPA 1.0; e.g.:
-	// future.keywords part of default keyword set, and don't require imports;
-	// 'if' and 'contains' required in rule heads;
-	// (some) strict checks on by default.
-	RegoV1
+	ruleHeadKeywordNone ruleHeadKeyword = 0
+	ruleHeadKeywordIf                   = 1 << iota
+	ruleHeadKeywordContains
 )
 
 var (
+	// ErrMaxParsingRecursionDepthExceeded is returned when the parser
+	// recursion exceeds the maximum allowed depth
+	ErrMaxParsingRecursionDepthExceeded = errors.New("max parsing recursion depth exceeded")
+
+	RegoV1CompatibleRef = Ref{RegoRootDocument, InternedTerm("v1")}
+	RegoV2CompatibleRef = Ref{RegoRootDocument, InternedTerm("v2")}
+
 	// this is the name to use for instantiating an empty set, e.g., `set()`.
 	setConstructor = RefTerm(VarTerm("set"))
 
@@ -66,59 +56,27 @@ var (
 		Var("$0"), Var("$1"), Var("$2"), Var("$3"), Var("$4"), Var("$5"),
 		Var("$6"), Var("$7"), Var("$8"), Var("$9"), Var("$10"),
 	}
-
-	// use static references to avoid allocations, and
-	// copy them to  the call term only when needed
-	memberWithKeyRef = MemberWithKey.Ref()
-	memberRef        = Member.Ref()
-
-	newlineBytes       = []byte{'\n'}
 	metadataBytes      = []byte("METADATA")
 	metadataParserPool = util.NewSyncPool[metadataParser]()
+	noScanOptions      []scanner.ScanOption
 )
-
-func (v RegoVersion) Int() int {
-	if v == RegoV1 {
-		return 1
-	}
-	return 0
-}
-
-func (v RegoVersion) String() string {
-	switch v {
-	case RegoV0:
-		return "v0"
-	case RegoV1:
-		return "v1"
-	case RegoV0CompatV1:
-		return "v0v1"
-	default:
-		return "unknown"
-	}
-}
-
-func RegoVersionFromInt(i int) RegoVersion {
-	if i == 1 {
-		return RegoV1
-	}
-	return RegoV0
-}
 
 // Note: This state is kept isolated from the parser so that we
 // can do efficient shallow copies of these values when doing a
 // save() and restore().
 type state struct {
-	errors    Errors
-	comments  []*Comment
-	hints     []string
-	s         *scanner.Scanner
-	loc       Location
-	lit       string
-	lastEnd   int
-	tokEnd    int
-	wildcard  int
-	tok       tokens.Token
-	skippedNL bool
+	errors               Errors
+	comments             []*Comment
+	hints                []string
+	s                    *scanner.Scanner
+	loc                  Location
+	lit                  string
+	lastEnd              int
+	tokEnd               int
+	wildcard             int
+	tok                  tokens.Token
+	skippedNL            bool
+	templateStringFailed bool
 }
 
 func (s *state) String() string {
@@ -156,6 +114,8 @@ type parsedTermCacheItem struct {
 	post   *state // post is the post-state that's restored on a cache-hit
 	offset int
 	next   *parsedTermCacheItem
+	st     state           // backing storage for post, so the entry is one allocation
+	sc     scanner.Scanner // backing storage for post.s
 }
 
 type parsedTermCache struct {
@@ -184,6 +144,8 @@ type ParserOptions struct {
 	AllFutureKeywords bool
 	FutureKeywords    []string
 	SkipRules         bool
+	// DropLocations drops locations from parsed modules.
+	DropLocations bool
 	// RegoVersion is the version of Rego to parse for.
 	RegoVersion RegoVersion
 }
@@ -293,9 +255,10 @@ func (p *Parser) parsedTermCacheLookup() (*Term, *state) {
 }
 
 func (p *Parser) parsedTermCachePush(t *Term, s0 *state) {
-	s1 := p.save()
 	o0 := s0.loc.Offset
-	entry := parsedTermCacheItem{t: t, post: s1, offset: o0}
+	entry := &parsedTermCacheItem{t: t, offset: o0, st: *p.s, sc: *p.s.s}
+	entry.st.s = &entry.sc
+	entry.post = &entry.st
 
 	// find the first one whose offset is smaller than ours
 	var e *parsedTermCacheItem
@@ -305,7 +268,7 @@ func (p *Parser) parsedTermCachePush(t *Term, s0 *state) {
 		}
 	}
 	entry.next = e
-	p.cache.m = &entry
+	p.cache.m = entry
 }
 
 // futureParser returns a shallow copy of `p` with an empty
@@ -342,39 +305,38 @@ func (p *Parser) presentParser() (*Parser, map[string]tokens.Token) {
 // comments as they are found. Any errors encountered while
 // parsing will be accumulated and returned as a list of Errors.
 func (p *Parser) Parse() ([]Statement, []*Comment, Errors) {
-
 	if p.po.Capabilities == nil {
 		p.po.Capabilities = CapabilitiesForThisVersion(CapabilitiesRegoVersion(p.po.RegoVersion))
 	}
 
 	allowedFutureKeywords := map[string]tokens.Token{}
 
-	if p.po.EffectiveRegoVersion() == RegoV1 {
-		if !p.po.Capabilities.ContainsFeature(FeatureRegoV1) {
+	if v := p.po.EffectiveRegoVersion(); v == RegoV1 || v == RegoV2 {
+		feature := FeatureRegoV1
+		if v == RegoV2 {
+			feature = FeatureRegoV2
+		}
+		if !p.po.Capabilities.ContainsFeature(feature) {
 			return nil, nil, Errors{
-				&Error{
-					Code:     ParseErr,
-					Message:  "illegal capabilities: rego_v1 feature required for parsing v1 Rego",
-					Location: nil,
-				},
+				&Error{Code: ParseErr, Message: fmt.Sprintf("illegal capabilities: %s feature required for parsing %s Rego", feature, v)},
 			}
 		}
 
 		// rego-v1 includes all v0 future keywords in the default language definition
 		maps.Copy(allowedFutureKeywords, futureKeywordsV0)
+		if v == RegoV2 {
+			// rego-v2 also includes all v1 future keywords
+			maps.Copy(allowedFutureKeywords, futureKeywordsV1)
+		}
 
 		for _, kw := range p.po.Capabilities.FutureKeywords {
-			if tok, ok := futureKeywords[kw]; ok {
+			if tok, ok := futureKeywordsV1[kw]; ok {
 				allowedFutureKeywords[kw] = tok
 			} else {
 				// For sake of error reporting, we still need to check that keywords in capabilities are known in v0
 				if _, ok := futureKeywordsV0[kw]; !ok {
 					return nil, nil, Errors{
-						&Error{
-							Code:     ParseErr,
-							Message:  fmt.Sprintf("illegal capabilities: unknown keyword: %v", kw),
-							Location: nil,
-						},
+						&Error{Code: ParseErr, Message: "illegal capabilities: unknown keyword: " + kw},
 					}
 				}
 			}
@@ -383,13 +345,7 @@ func (p *Parser) Parse() ([]Statement, []*Comment, Errors) {
 		// Check that explicitly requested future keywords are known.
 		for _, kw := range p.po.FutureKeywords {
 			if _, ok := allowedFutureKeywords[kw]; !ok {
-				return nil, nil, Errors{
-					&Error{
-						Code:     ParseErr,
-						Message:  fmt.Sprintf("unknown future keyword: %v", kw),
-						Location: nil,
-					},
-				}
+				return nil, nil, Errors{&Error{Code: ParseErr, Message: "unknown future keyword: " + kw}}
 			}
 		}
 	} else {
@@ -397,13 +353,7 @@ func (p *Parser) Parse() ([]Statement, []*Comment, Errors) {
 			var ok bool
 			allowedFutureKeywords[kw], ok = allFutureKeywords[kw]
 			if !ok {
-				return nil, nil, Errors{
-					&Error{
-						Code:     ParseErr,
-						Message:  fmt.Sprintf("illegal capabilities: unknown keyword: %v", kw),
-						Location: nil,
-					},
-				}
+				return nil, nil, Errors{&Error{Code: ParseErr, Message: "illegal capabilities: unknown keyword: " + kw}}
 			}
 		}
 
@@ -413,48 +363,32 @@ func (p *Parser) Parse() ([]Statement, []*Comment, Errors) {
 		}
 	}
 
-	var err error
-	p.s.s, err = scanner.New(p.r)
-	if err != nil {
-		return nil, nil, Errors{
-			&Error{
-				Code:     ParseErr,
-				Message:  err.Error(),
-				Location: nil,
-			},
-		}
-	}
-
-	selected := map[string]tokens.Token{}
+	var selected map[string]tokens.Token
 	if p.po.AllFutureKeywords {
+		selected = make(map[string]tokens.Token, len(allowedFutureKeywords))
 		maps.Copy(selected, allowedFutureKeywords)
 	} else {
 		if p.po.EffectiveRegoVersion() == RegoV1 {
+			selected = make(map[string]tokens.Token, len(futureKeywordsV0)+len(p.po.FutureKeywords))
 			for kw := range futureKeywordsV0 {
 				tok, ok := allowedFutureKeywords[kw]
 				if !ok {
-					return nil, nil, Errors{
-						&Error{
-							Code:     ParseErr,
-							Message:  fmt.Sprintf("unknown future keyword: %v", kw),
-							Location: nil,
-						},
-					}
+					return nil, nil, Errors{&Error{Code: ParseErr, Message: "unknown future keyword: " + kw}}
 				}
 				selected[kw] = tok
 			}
+		} else if p.po.EffectiveRegoVersion() == RegoV2 {
+			// For now, v2 contains all known future keywords
+			selected = map[string]tokens.Token{}
+			maps.Copy(selected, allFutureKeywords)
+		} else {
+			selected = make(map[string]tokens.Token, len(p.po.FutureKeywords))
 		}
 
 		for _, kw := range p.po.FutureKeywords {
 			tok, ok := allowedFutureKeywords[kw]
 			if !ok {
-				return nil, nil, Errors{
-					&Error{
-						Code:     ParseErr,
-						Message:  fmt.Sprintf("unknown future keyword: %v", kw),
-						Location: nil,
-					},
-				}
+				return nil, nil, Errors{&Error{Code: ParseErr, Message: "unknown future keyword: " + kw}}
 			}
 			selected[kw] = tok
 		}
@@ -464,12 +398,13 @@ func (p *Parser) Parse() ([]Statement, []*Comment, Errors) {
 		p.notBodies = true
 	}
 
-	p.s.s = p.s.s.WithKeywords(selected)
+	var err error
+	if p.s.s, err = scanner.New(p.r); err != nil {
+		return nil, nil, Errors{&Error{Code: ParseErr, Message: err.Error()}}
+	}
 
-	if p.po.EffectiveRegoVersion() == RegoV1 {
-		for kw, tok := range futureKeywordsV0 {
-			p.s.s.AddKeyword(kw, tok)
-		}
+	for name, token := range selected {
+		p.s.s.AddKeyword(name, token)
 	}
 
 	// read the first token to initialize the parser
@@ -484,38 +419,56 @@ func (p *Parser) Parse() ([]Statement, []*Comment, Errors) {
 	// next type of statement. If a statement can be parsed, continue from that
 	// point trying to parse packages, imports, etc. in the same order.
 	for p.s.tok != tokens.EOF {
-		s := p.save()
+		var s *state
 
-		if pkg := p.parsePackage(); pkg != nil {
-			stmts = append(stmts, pkg)
-			continue
-		} else if len(p.s.errors) > 0 {
+		// Reported here rather than in parseRules: `package := 1` and `import := 1`
+		// are consumed by the statement parsers below, which fail pointing at the
+		// assign token instead of the keyword.
+		if !p.po.SkipRules && p.errKeywordRuleName(false) {
 			break
 		}
 
-		p.restore(s)
-		s = p.save()
-
-		if imp := p.parseImport(); imp != nil {
-			if RegoRootDocument.Equal(imp.Path.Value.(Ref)[0]) {
-				p.regoV1Import(imp)
+		if p.s.tok == tokens.Package {
+			s = p.save()
+			if pkg := p.parsePackage(); pkg != nil {
+				if p.s.tok == tokens.Sub {
+					// A trailing minus is not part of the path, and would
+					// otherwise be parsed as a unary minus on the next statement.
+					p.illegalToken()
+					break
+				}
+				stmts = append(stmts, pkg)
+				continue
+			} else if len(p.s.errors) > 0 {
+				break
 			}
-
-			if FutureRootDocument.Equal(imp.Path.Value.(Ref)[0]) {
-				p.futureImport(imp, allowedFutureKeywords)
-			}
-
-			stmts = append(stmts, imp)
-			continue
-		} else if len(p.s.errors) > 0 {
-			break
+			p.restore(s)
 		}
 
-		p.restore(s)
+		if p.s.tok == tokens.Import {
+			s = p.save()
+			if imp := p.parseImport(); imp != nil {
+				if p.s.tok == tokens.Sub {
+					p.illegalToken()
+					break
+				}
+				if RegoRootDocument.Equal(imp.Path.Value.(Ref)[0]) {
+					p.regoImport(imp)
+					p.reclassifyKeyword()
+				} else if FutureRootDocument.Equal(imp.Path.Value.(Ref)[0]) {
+					p.futureImport(imp, allowedFutureKeywords)
+					p.reclassifyKeyword()
+				}
+				stmts = append(stmts, imp)
+				continue
+			} else if len(p.s.errors) > 0 {
+				break
+			}
+			p.restore(s)
+		}
 
 		if !p.po.SkipRules {
 			s = p.save()
-
 			if rules := p.parseRules(); rules != nil {
 				for i := range rules {
 					stmts = append(stmts, rules[i])
@@ -524,7 +477,6 @@ func (p *Parser) Parse() ([]Statement, []*Comment, Errors) {
 			} else if len(p.s.errors) > 0 {
 				break
 			}
-
 			p.restore(s)
 		}
 
@@ -558,29 +510,58 @@ func (p *Parser) parseAnnotations(stmts []Statement) []Statement {
 }
 
 func parseAnnotations(comments []*Comment) (stmts []*Annotations, errs Errors) {
-	numBlocks := CountFunc(comments, IsMetadataComment)
-	if numBlocks == 0 {
+	return parseMetadataBlocks(util.Count(IsMetadataComment, comments...), func(yield func(unparsedAnnotation) bool) {
+		for b := range metadataBlocks(comments) {
+			if !yield(unparsedAnnotation{comments: b}) {
+				return
+			}
+		}
+	})
+}
+
+// metadataBlocks yields the comments of each METADATA block.
+func metadataBlocks(comments []*Comment) iter.Seq[[]*Comment] {
+	return func(yield func([]*Comment) bool) {
+		for i := 0; i < len(comments); {
+			if !IsMetadataComment(comments[i]) {
+				i++
+				continue
+			}
+			end := i + 1 // scan until end of block
+			for end < len(comments) && !blockBuster(comments[end], comments[end-1]) {
+				end++
+			}
+			if !yield(comments[i:end:end]) {
+				return
+			}
+			i = end
+		}
+	}
+}
+
+// parseMetadataBlocks parses n blocks into annotations attached to the blocks' nodes.
+func parseMetadataBlocks(n int, blocks iter.Seq[unparsedAnnotation]) (stmts []*Annotations, errs Errors) {
+	if n == 0 {
 		return nil, nil
 	}
 
-	stmts = make([]*Annotations, 0, numBlocks)
+	stmts = make([]*Annotations, 0, n)
 	mdp := metadataParserPool.Get()
 	if mdp.buf == nil {
 		mdp.buf = &bytes.Buffer{}
 	}
 
-	for i := range comments {
-		if IsMetadataComment(comments[i]) { // scan until end of block
-			mdp.Reset(comments[i].Location)
-			for i++; i < len(comments) && !blockBuster(comments[i], comments[i-1]); i++ {
-				mdp.Append(comments[i])
-			}
+	for b := range blocks {
+		mdp.Reset(b.comments[0].Location)
+		for _, c := range b.comments[1:] {
+			mdp.Append(c)
+		}
 
-			if a, err := mdp.Parse(); err != nil {
-				errs = append(errs, &Error{Code: ParseErr, Message: err.Error(), Location: mdp.loc})
-			} else {
-				stmts = append(stmts, a)
-			}
+		if a, err := mdp.Parse(); err != nil {
+			errs = append(errs, &Error{Code: ParseErr, Message: err.Error(), Location: mdp.loc})
+		} else {
+			a.node = b.node
+			stmts = append(stmts, a)
 		}
 	}
 
@@ -738,10 +719,17 @@ func (p *Parser) parseImport() *Import {
 		}
 
 		if alias := p.parseTerm(); alias != nil {
-			v, ok := alias.Value.(Var)
-			if ok {
+			switch v := alias.Value.(type) {
+			case Var:
 				imp.Alias = v
+				imp.AliasLocation = alias.Location
 				return &imp
+			case Ref:
+				// input and data are parsed as single-term refs.
+				if len(v) == 1 && RootDocumentNames.Contains(v[0]) {
+					p.errorf(alias.Location, "unexpected import alias, must not be a reserved name, got: %v", v[0])
+					return nil
+				}
 			}
 		}
 		p.illegal("expected var")
@@ -811,6 +799,94 @@ func scanAheadRef(p *Parser) bool {
 	return false
 }
 
+// keywordRuleNameFollowers maps a keyword token to the tokens that, following it,
+// make the statement unambiguously a rule declaration.
+var (
+	ruleNameFollowers = []tokens.Token{tokens.Assign, tokens.Unify, tokens.If, tokens.Contains, tokens.LParen}
+	// `not`/`and`/`or` drop '(': at the start of a statement, `not (x)` is a negated
+	// group and `or(x, y)` a call to the set union built-in, not rule heads.
+	operatorRuleNameFollowers = []tokens.Token{tokens.Assign, tokens.Unify, tokens.If, tokens.Contains}
+	// `package`/`import` drop `if` and `contains`: both take a path that may itself
+	// be named after a keyword, as in `package contains` or `import if.foo`.
+	pathRuleNameFollowers    = []tokens.Token{tokens.Assign, tokens.Unify, tokens.LParen}
+	keywordRuleNameFollowers = map[tokens.Token][]tokens.Token{
+		tokens.Every:      ruleNameFollowers,
+		tokens.If:         ruleNameFollowers,
+		tokens.In:         ruleNameFollowers,
+		tokens.Some:       ruleNameFollowers,
+		tokens.As:         ruleNameFollowers,
+		tokens.Package:    pathRuleNameFollowers,
+		tokens.Import:     pathRuleNameFollowers,
+		tokens.Not:        operatorRuleNameFollowers,
+		tokens.LogicalAnd: operatorRuleNameFollowers,
+		tokens.LogicalOr:  operatorRuleNameFollowers,
+		// `contains` outside of a rule head parses as a plain var, so `contains := x`
+		// is still a legal query; as a rule it's caught by the rego-v1 check.
+		tokens.Contains: {tokens.If, tokens.Contains},
+	}
+)
+
+// reclassifyKeyword re-tags the lookahead token after an import that registered
+// new keywords with the scanner. The parser reads one token ahead, so the first
+// token of the statement following the import was scanned before the scanner
+// knew about the keyword, and would otherwise be treated as a plain identifier.
+func (p *Parser) reclassifyKeyword() {
+	if p.s.tok != tokens.Ident {
+		return
+	}
+
+	if tok, ok := allFutureKeywords[p.s.lit]; ok && p.s.s.IsKeyword(p.s.lit) {
+		p.s.tok = tok
+	}
+}
+
+// errKeywordRuleName reports an error if the current token is a keyword used as a
+// rule name, e.g. `every := 1`, and returns whether it did. A statement that began
+// with `default` can only be a rule, so no lookahead is needed there.
+func (p *Parser) errKeywordRuleName(isDefault bool) bool {
+	followers, ok := keywordRuleNameFollowers[p.s.tok]
+	if !ok {
+		return false
+	}
+
+	keyword, loc := p.s.tok, p.s.Loc()
+
+	if !isDefault {
+		s := p.save()
+		p.scan()
+		next := p.s.tok
+		p.restore(s)
+
+		if !slices.Contains(followers, next) {
+			return false
+		}
+	}
+
+	p.errorf(loc, "%s keyword cannot be used for rule name", keyword)
+
+	return true
+}
+
+// scanAheadLogicalCall rewrites an `and`/`or` keyword token to tokens.Ident when
+// it's immediately followed by `(`. Only valid where a term is expected: there,
+// the operator reading is impossible, so it must be a function (`&`/`|` set built-ins).
+// Operator position is decided before any term is parsed, which is what keeps `x and (b)` a keyword.
+func scanAheadLogicalCall(p *Parser) {
+	if p.s.tok != tokens.LogicalAnd && p.s.tok != tokens.LogicalOr {
+		return
+	}
+
+	s := p.save()
+	p.scanWS()
+	tok := p.s.tok
+	p.restore(s)
+
+	if tok == tokens.LParen {
+		// This is a call to a function named `and`/`or`
+		p.s.tok = tokens.Ident
+	}
+}
+
 func (p *Parser) parseRules() []*Rule {
 
 	var rule Rule
@@ -826,6 +902,9 @@ func (p *Parser) parseRules() []*Rule {
 	}
 
 	if p.s.tok != tokens.Ident {
+		if rule.Default {
+			p.errKeywordRuleName(true)
+		}
 		return nil
 	}
 
@@ -835,7 +914,7 @@ func (p *Parser) parseRules() []*Rule {
 	}
 
 	if usesContains {
-		rule.Head.keywords = append(rule.Head.keywords, tokens.Contains)
+		rule.Head.keywords |= ruleHeadKeywordContains
 	}
 
 	if rule.Default {
@@ -849,7 +928,8 @@ func (p *Parser) parseRules() []*Rule {
 			}
 		}
 
-		rule.Body = NewBody(NewExpr(BooleanTerm(true).SetLocation(rule.Location)).SetLocation(rule.Location))
+		rule.Location.Text = p.s.Text(rule.Location.Offset, p.s.lastEnd)
+		rule.Body = implicitTrueBody(rule.Location)
 		return []*Rule{&rule}
 	}
 
@@ -894,16 +974,21 @@ func (p *Parser) parseRules() []*Rule {
 
 	switch {
 	case hasIf:
-		rule.Head.keywords = append(rule.Head.keywords, tokens.If)
+		rule.Head.keywords |= ruleHeadKeywordIf
 		p.scan()
 		s := p.save()
+
+		// Only a set term with a leading '{' is ambiguous with a body;
+		// e.g.: 'not {...}' and 'set()' parses to a set literal, but have no ambiguous leading '{'
+		leadingBrace := p.s.tok == tokens.LBrace
+
 		if expr := p.parseLiteral(); expr != nil {
 			// NOTE(sr): set literals are never false or undefined, so parsing this as
 			//  p if { true }
 			//       ^^^^^^^^ set of one element, `true`
 			// isn't valid.
 			isSetLiteral := false
-			if t, ok := expr.Terms.(*Term); ok {
+			if t, ok := expr.Terms.(*Term); ok && leadingBrace {
 				_, isSetLiteral = t.Value.(Set)
 			}
 			// expr.Term is []*Term or Every
@@ -911,6 +996,12 @@ func (p *Parser) parseRules() []*Rule {
 				rule.Body.Append(expr)
 				break
 			}
+		}
+
+		if !leadingBrace {
+			// Without a leading '{' there is no '{ BODY }' rule body to fall back to,
+			// so the literal's own error is the useful one; restoring would drop it.
+			return nil
 		}
 
 		// parsing as literal didn't work out, expect '{ BODY }'
@@ -925,7 +1016,7 @@ func (p *Parser) parseRules() []*Rule {
 		p.scan()
 
 	case usesContains:
-		rule.Body = NewBody(NewExpr(BooleanTerm(true).SetLocation(rule.Location)).SetLocation(rule.Location))
+		rule.Body = implicitTrueBody(rule.Location)
 		rule.generatedBody = true
 		rule.Location = rule.Head.Location
 
@@ -996,7 +1087,6 @@ func (p *Parser) parseRules() []*Rule {
 }
 
 func (p *Parser) parseElse(head *Head) *Rule {
-
 	var rule Rule
 	rule.SetLoc(p.s.Loc())
 
@@ -1018,7 +1108,7 @@ func (p *Parser) parseElse(head *Head) *Rule {
 	switch p.s.tok {
 	case tokens.LBrace, tokens.If: // no value, but a body follows directly
 		rule.Head.generatedValue = true
-		rule.Head.Value = BooleanTerm(true)
+		rule.Head.Value = InternedBooleanTrue
 	case tokens.Assign, tokens.Unify:
 		rule.Head.Assign = tokens.Assign == p.s.tok
 		p.scan()
@@ -1036,14 +1126,13 @@ func (p *Parser) parseElse(head *Head) *Rule {
 	hasLBrace := p.s.tok == tokens.LBrace
 
 	if !hasIf && !hasLBrace {
-		rule.Body = NewBody(NewExpr(BooleanTerm(true)))
+		rule.Body = implicitTrueBody(rule.Location)
 		rule.generatedBody = true
-		setLocRecursive(rule.Body, rule.Location)
 		return &rule
 	}
 
 	if hasIf {
-		rule.Head.keywords = append(rule.Head.keywords, tokens.If)
+		rule.Head.keywords |= ruleHeadKeywordIf
 		p.scan()
 	}
 
@@ -1059,7 +1148,7 @@ func (p *Parser) parseElse(head *Head) *Rule {
 			return nil
 		}
 		rule.Body.Append(expr)
-		setLocRecursive(rule.Body, rule.Location)
+		setLocRecursiveBody(rule.Body, rule.Location)
 	} else {
 		p.illegal("rule body expected")
 		return nil
@@ -1178,12 +1267,12 @@ func (p *Parser) parseBody(end tokens.Token) Body {
 }
 
 func (p *Parser) parseQuery(requireSemi bool, end tokens.Token) Body {
-	body := Body{}
-
 	if p.s.tok == end {
 		p.error(p.s.Loc(), "found empty body")
 		return nil
 	}
+
+	body := Body{}
 
 	for {
 		expr := p.parseLiteral()
@@ -1205,6 +1294,7 @@ func (p *Parser) parseQuery(requireSemi bool, end tokens.Token) Body {
 		if !p.s.skippedNL {
 			// If there was already an error then don't pile this one on
 			if len(p.s.errors) == 0 {
+				p.hintMissingInfixKeyword()
 				p.illegal(`expected \n or %s or %s`, tokens.Semicolon, end)
 			}
 			return nil
@@ -1236,12 +1326,20 @@ func (p *Parser) parseLiteral() (expr *Expr) {
 	// binary. Otherwise, restore and fall through to regular handling.
 	if p.s.tok == tokens.LBrace && p.logicalKeywordsActive() {
 		s := p.save()
+		cache := p.cache.m
+		braceOffset := p.s.loc.Offset
 		bodyLoc := p.s.Loc()
 		p.scan()
 		body := p.parseBody(tokens.RBrace)
 		if body != nil {
 			p.scan() // consume `}`
 			if p.s.tok == tokens.LogicalAnd || p.s.tok == tokens.LogicalOr {
+				// Only now are the braces known to be an operand rather than a rule body.
+				if isAmbiguousUnionBody(body) {
+					p.errorAmbiguousUnionBody(bodyLoc, braceOffset, body, "")
+					return nil
+				}
+
 				outer := p.parseLogicalOrChain(body, true, bodyLoc)
 				if outer == nil {
 					return nil
@@ -1250,6 +1348,7 @@ func (p *Parser) parseLiteral() (expr *Expr) {
 			}
 		}
 		p.restore(s)
+		p.cache.m = cache
 	}
 
 	// LHS/whole parenthesized group at statement start: `(a or b)`,
@@ -1257,7 +1356,7 @@ func (p *Parser) parseLiteral() (expr *Expr) {
 	// parens hold or precede an and/or; otherwise (`({})`, `({a})`, `(a == b)`) it
 	// restores and we fall through so parseExpr handles the term.
 	if p.s.tok == tokens.LParen && p.logicalKeywordsActive() {
-		if body, explicit, loc, committed := p.parseLogicalGroup(false); committed {
+		if body, explicit, loc, committed := p.parseLogicalGroup(false, ""); committed {
 			if body == nil {
 				return nil
 			}
@@ -1287,11 +1386,14 @@ func (p *Parser) parseLiteral() (expr *Expr) {
 	}
 
 	if negated && p.notBodies && p.s.tok == tokens.LBrace {
-		nb := p.parseNotBody(notLoc)
-		if nb == nil {
-			return nil
+		if nb, committed := p.parseNotBody(notLoc); committed {
+			if nb == nil {
+				return nil
+			}
+			// A not-body is a complete operand, so it may lead an and/or chain:
+			// `not { x } and y`.
+			return p.foldLogicalTail(NewBody(nb), false, nb.Location)
 		}
-		return p.attachWith(nb)
 	}
 
 	switch p.s.tok {
@@ -1317,7 +1419,7 @@ func (p *Parser) isAllowedRefKeyword(t tokens.Token) bool {
 }
 
 func (p *Parser) isAllowedRefKeywordStr(s string) bool {
-	if p.po.Capabilities.ContainsFeature(FeatureKeywordsInRefs) {
+	if p.po.Capabilities.ContainsFeatureAt(FeatureKeywordsInRefs, p.po.EffectiveRegoVersion()) {
 		return IsKeywordInRegoVersion(s, p.po.EffectiveRegoVersion()) || p.s.s.IsKeyword(s)
 	}
 
@@ -1325,14 +1427,12 @@ func (p *Parser) isAllowedRefKeywordStr(s string) bool {
 }
 
 func (p *Parser) parseLiteralExpr(negated bool, notLoc *Location) *Expr {
-	startOffset := p.s.loc.Offset
-	startLoc := p.s.Loc()
 	s := p.save()
 
 	// Negated parenthesized group: `not (a or b)`. The parens are an operand of
 	// `not`, so any `{...}` inside is a body.
-	if negated && p.notBodies && p.s.tok == tokens.LParen && p.logicalKeywordsActive() {
-		if body, explicit, _, committed := p.parseLogicalGroup(true); committed {
+	if negated && p.notBodies && p.s.tok == tokens.LParen {
+		if body, explicit, _, committed := p.parseLogicalGroup(true, "not "); committed {
 			if body == nil {
 				return nil
 			}
@@ -1395,8 +1495,20 @@ func (p *Parser) parseLiteralExpr(negated bool, notLoc *Location) *Expr {
 			}
 
 			if expr.Location == nil {
-				startLoc.Text = p.s.Text(startOffset, p.s.lastEnd)
+				startLoc := s.Loc()
+				startLoc.Text = p.s.Text(startLoc.Offset, p.s.lastEnd)
 				expr.SetLoc(startLoc)
+			}
+
+			if notLoc == nil && bytes.HasPrefix(expr.Location.Text, []byte("{")) {
+				// `{}` on its own is an empty body
+				if isEmptyObjectTerm(expr) {
+					p.error(expr.Location, "found empty body")
+					return nil
+				}
+
+				p.errorBraceLedOperand(expr.Location, expr.Location.Text, p.s.tok.String())
+				return nil
 			}
 
 			outer := p.parseLogicalOrChain(NewBody(expr), false, expr.Location)
@@ -1429,7 +1541,6 @@ func (p *Parser) parseWith() []*With {
 
 		switch with.Target.Value.(type) {
 		case Ref, Var:
-			break
 		default:
 			p.illegal("expected with target path")
 		}
@@ -1464,6 +1575,60 @@ func (p *Parser) attachWith(e *Expr) *Expr {
 		}
 	}
 	return e
+}
+
+// infixFutureKeywords are the future keywords usable as infix operators in a
+// rule body, mapped to an example of the expression each enables.
+var infixFutureKeywords = map[string]string{
+	"in":  "x in xs",
+	"and": "x and y",
+	"or":  "x or y",
+}
+
+// hintMissingInfixKeyword hints at the import for a body expression trailed by
+// a plain `in`/`and`/`or` identifier, or by the comma of `k, v in xs`. Only
+// call it when an error is about to be reported: an unconsumed hint would end
+// up attached to a later, unrelated error.
+func (p *Parser) hintMissingInfixKeyword() {
+	// Something more specific, like `some x in xs`, already hinted.
+	if len(p.s.hints) > 0 {
+		return
+	}
+
+	kw := "in"
+
+	switch p.s.tok {
+	case tokens.Ident:
+		// An active keyword scans as its own token, so an Ident means it's
+		// the import that's missing.
+		kw = p.s.lit
+		if _, ok := infixFutureKeywords[kw]; !ok {
+			return
+		}
+	case tokens.Comma:
+		// Only hint on `k, v in xs`, so require a membership expr after the comma.
+		s := p.save()
+		p.scan()
+		term := p.futureParser().parseTermInfixCall()
+		p.restore(s)
+
+		if term == nil {
+			return
+		}
+		call, ok := term.Value.(Call)
+		if !ok || len(call) == 0 {
+			return
+		}
+		switch call[0].String() {
+		case Member.Name, MemberWithKey.Name:
+		default:
+			return
+		}
+	default:
+		return
+	}
+
+	p.hint(fmt.Sprintf("`import future.keywords.%s` for `%s` expressions", kw, infixFutureKeywords[kw]))
 }
 
 func (p *Parser) errWithOnOperand(loc *Location, kw string) {
@@ -1566,19 +1731,58 @@ func (p *Parser) parseSome() *Expr {
 	return NewExpr(decl).SetLocation(decl.Location)
 }
 
-func (p *Parser) parseNotBody(notLoc *Location) *Expr {
+// parseNotBody parses `{...}` after `not` as a body. If a ref operator follows
+// the closing brace, the braces are a term instead: the parser is restored to
+// the opening brace and committed is false. Otherwise committed is true, and a
+// nil expression means an error was reported.
+func (p *Parser) parseNotBody(notLoc *Location) (expr *Expr, committed bool) {
+	braceOffset := p.s.loc.Offset
+	braceLoc := p.s.Loc()
+	s := p.save()
 	p.scan() // consume `{`
+
+	// `not {}` is an empty body, which parseBody reports precisely; only non-empty
+	// braces are worth re-reading as a value.
+	empty := p.s.tok == tokens.RBrace
 
 	body := p.parseBody(tokens.RBrace)
 	if body == nil {
-		return nil
+		if empty {
+			return nil, true
+		}
+
+		// The braces may hold a value rather than a body. If so, report the
+		// contract and its escapes; if not, keep the body error.
+		failed := p.save()
+		p.restore(s)
+
+		// The operand can extend past the braces (`{1, 2} & input.s == set()`),
+		// and parens group rather than delimit, so it is the whole operand that has to be wrapped.
+		if term := p.parseTermInfixCall(); term != nil {
+			p.errorOperandBraceNeedsBody(braceLoc, p.s.Text(braceOffset, p.s.lastEnd), term, "not ")
+			return nil, true
+		}
+
+		p.restore(failed)
+
+		return nil, true
 	}
 	p.scan() // consume `}`
+
+	if p.s.tok == tokens.LBrack || p.s.tok == tokens.Dot {
+		p.restore(s)
+		return nil, false
+	}
+
+	if isAmbiguousUnionBody(body) {
+		p.errorAmbiguousUnionBody(braceLoc, braceOffset, body, "not ")
+		return nil, true
+	}
 
 	// Extend the location to also include the 'not ' prefix
 	spanned := p.extendLoc(notLoc)
 	not := &Not{Body: body, ExplicitBody: true, Location: spanned}
-	return NewExpr(not).SetLocation(spanned)
+	return NewExpr(not).SetLocation(spanned), true
 }
 
 // logicalKeywordsActive reports whether the scanner currently treats `and` or
@@ -1616,7 +1820,7 @@ func (p *Parser) parseLogicalOrChain(lhsBody Body, lhsExplicit bool, lhsLoc *Loc
 	for p.s.tok == tokens.LogicalOr {
 		p.scan()
 
-		rhsBody, rhsExplicit, rhsLoc := p.parseLogicalOperand()
+		rhsBody, rhsExplicit, rhsLoc := p.parseLogicalOperand("or")
 		if rhsBody == nil {
 			return nil
 		}
@@ -1630,6 +1834,8 @@ func (p *Parser) parseLogicalOrChain(lhsBody Body, lhsExplicit bool, lhsLoc *Loc
 			rhsBody = NewBody(andExpr)
 			rhsExplicit = false
 		}
+
+		p.checkVoidCallOperands(lhsBody, rhsBody, "or")
 
 		exprLoc := p.extendLoc(lhsLoc)
 		node := &LogicalOr{
@@ -1663,10 +1869,12 @@ func (p *Parser) parseLogicalAndChain(lhsBody Body, lhsExplicit bool, lhsLoc *Lo
 	for p.s.tok == tokens.LogicalAnd {
 		p.scan()
 
-		rhsBody, rhsExplicit, _ := p.parseLogicalOperand()
+		rhsBody, rhsExplicit, _ := p.parseLogicalOperand("and")
 		if rhsBody == nil {
 			return nil
 		}
+
+		p.checkVoidCallOperands(lhsBody, rhsBody, "and")
 
 		exprLoc := p.extendLoc(lhsLoc)
 		node := &LogicalAnd{
@@ -1705,16 +1913,49 @@ func isNegated(p *Parser) bool {
 	return tok != tokens.Dot && tok != tokens.LBrack
 }
 
-// parseLogicalOperand parses a single operand of an `and`/`or` expression.
-func (p *Parser) parseLogicalOperand() (Body, bool, *Location) {
+// parseLogicalOperand parses a single operand of an `and`/`or` expression. op is
+// the operator the operand belongs to, or "" when the caller is speculating and
+// will restore on failure.
+func (p *Parser) parseLogicalOperand(op string) (Body, bool, *Location) {
 	if p.s.tok == tokens.LBrace {
+		braceOffset := p.s.loc.Offset
 		loc := p.s.Loc()
+		s := p.save()
 		p.scan()
+
+		// `{}` is an empty body, which parseBody reports precisely; only non-empty
+		// braces are worth re-reading as a value.
+		empty := p.s.tok == tokens.RBrace
+
 		body := p.parseBody(tokens.RBrace)
 		if body == nil {
+			if empty || op == "" {
+				return nil, false, nil
+			}
+
+			// The braces may hold a value rather than a body.
+			failed := p.save()
+			p.restore(s)
+
+			// The operand can extend past the braces (`{1, 2} & input.s == set()`),
+			// and parens group rather than delimit, so it is the whole operand that has to be wrapped.
+			if term := p.parseTermInfixCall(); term != nil {
+				p.errorBraceLedOperand(loc, p.s.Text(braceOffset, p.s.lastEnd), op)
+				return nil, false, nil
+			}
+
+			p.restore(failed)
+
 			return nil, false, nil
 		}
 		p.scan()
+
+		if isAmbiguousUnionBody(body) {
+			// Report, but hand the body back: if the caller is a paren group that
+			// restores, the error is rolled back with it.
+			p.errorAmbiguousUnionBody(loc, braceOffset, body, "")
+		}
+
 		return body, true, loc
 	}
 
@@ -1726,11 +1967,12 @@ func (p *Parser) parseLogicalOperand() (Body, bool, *Location) {
 	}
 
 	if negated && p.notBodies && p.s.tok == tokens.LBrace {
-		nb := p.parseNotBody(notLoc)
-		if nb == nil {
-			return nil, false, nil
+		if nb, committed := p.parseNotBody(notLoc); committed {
+			if nb == nil {
+				return nil, false, nil
+			}
+			return NewBody(nb), false, nb.Location
 		}
-		return NewBody(nb), false, nb.Location
 	}
 
 	// Parenthesized logical group operand: `(a or b)` or, when negated,
@@ -1738,7 +1980,12 @@ func (p *Parser) parseLogicalOperand() (Body, bool, *Location) {
 	// body. If the parens don't hold a logical group parseLogicalGroup restores
 	// state and we fall through so parseExpr can handle `(a == b)` as a term.
 	if p.s.tok == tokens.LParen && p.logicalKeywordsActive() && (!negated || p.notBodies) {
-		if body, explicit, loc, committed := p.parseLogicalGroup(true); committed {
+		prefix := ""
+		if negated {
+			prefix = "not "
+		}
+
+		if body, explicit, loc, committed := p.parseLogicalGroup(true, prefix); committed {
 			if body == nil {
 				return nil, false, nil
 			}
@@ -1775,6 +2022,138 @@ func (p *Parser) parseLogicalOperand() (Body, bool, *Location) {
 	}
 
 	return NewBody(expr), false, expr.Location
+}
+
+// isAmbiguousUnionBody reports whether b is a single-expression body holding a
+// bare infix `|` set union. Written that way, `{ ... | ... }` cannot be told apart
+// from a set comprehension; the call form (`or(x, y)`) and the parenthesized form
+// (`(x | y)`) can, and are left alone.
+func isAmbiguousUnionBody(b Body) bool {
+	if len(b) == 0 {
+		return false
+	}
+
+	// The first expression decides: `{A | B; C}` also reads as a comprehension with
+	// head A and body `B; C`, so trailing expressions don't disambiguate anything.
+	terms, ok := b[0].Terms.([]*Term)
+	if !ok || !Interned.Refs.Or.Equal(b[0].Operator()) {
+		return false
+	}
+
+	// The operator's text is `|` for the infix form and `or` for the call form.
+	if terms[0].Location == nil || string(terms[0].Location.Text) != "|" {
+		return false
+	}
+
+	return b[0].Location == nil || !bytes.HasPrefix(bytes.TrimSpace(b[0].Location.Text), []byte("("))
+}
+
+// errorOperandBraceNeedsBody reports `{...}` in an operand position holding a value instead of expressions.
+func (p *Parser) errorOperandBraceNeedsBody(loc *Location, operand []byte, term *Term, prefix string) {
+	p.hint(fmt.Sprintf("write `%s(%s)` to negate the value, or `%s{%s}` for a body holding it",
+		prefix, operand, prefix, operand))
+	p.errorf(loc, "`{...}` in an operand position must contain expression(s), got: %s", ValueName(braceLedValue(term)))
+}
+
+// braceLedValue returns the value opened by the leading `{` of t. An infix call
+// renders its lhs operand first, so `{1, 2} & s` is brace-led by the set; refs are
+// left alone, as `{"a": 1}["a"]` is reported as the ref it is.
+func braceLedValue(t *Term) Value {
+	if call, ok := t.Value.(Call); ok && len(call) > 0 {
+		if bi, ok := BuiltinMap[call[0].String()]; ok && bi.Infix != "" && len(call) == bi.Decl.Arity()+1 {
+			return braceLedValue(call[1])
+		}
+	}
+
+	return t.Value
+}
+
+// isEmptyObjectTerm reports whether expr is exactly `{}`. In an operand position
+// those braces open a body, so an empty one is an empty body - not the empty
+// object the term parser read.
+func isEmptyObjectTerm(expr *Expr) bool {
+	if len(expr.With) > 0 {
+		return false
+	}
+
+	t, ok := expr.Terms.(*Term)
+	if !ok {
+		return false
+	}
+
+	obj, ok := t.Value.(Object)
+
+	return ok && obj.Len() == 0
+}
+
+// errorBraceLedOperand reports an `and`/`or` operand whose leading `{` opens a
+// value rather than a body. In an operand position the braces are read as an
+// explicit body, so the value form has to be parenthesized, on both sides of the
+// operator.
+func (p *Parser) errorBraceLedOperand(loc *Location, operand []byte, op string) {
+	p.hint(fmt.Sprintf("wrap the operand to keep the value: `(%s) %s ...`", operand, op))
+	p.errorf(loc, "operand of `%s` cannot begin with `{` unless the braces hold a body", op)
+}
+
+func (p *Parser) checkVoidCallOperands(lhs, rhs Body, op string) {
+	if name, loc := voidCallOperand(lhs); name != "" {
+		p.errorVoidCallOperand(loc, name, op)
+	}
+
+	if name, loc := voidCallOperand(rhs); name != "" {
+		p.errorVoidCallOperand(loc, name, op)
+	}
+}
+
+func (p *Parser) errorVoidCallOperand(loc *Location, name, op string) {
+	p.hint(fmt.Sprintf("`%s` produces no value and always succeeds, so the operand can never fail; move it out of the operand, or add an expression that can fail", name))
+	p.errorf(loc, "operand of `%s` cannot consist only of calls to `%s`", op, name)
+}
+
+// voidCallOperand returns the name and location of the first void builtin called by
+// an operand whose body does nothing else; negated operands are left alone.
+func voidCallOperand(body Body) (string, *Location) {
+	var name string
+	var loc *Location
+
+	for _, expr := range body {
+		if expr.Negated || !expr.IsCall() {
+			return "", nil
+		}
+
+		bi, ok := BuiltinMap[expr.Operator().String()]
+		if !ok || bi.Decl == nil || bi.Decl.Result() != nil {
+			return "", nil
+		}
+
+		if name == "" {
+			name, loc = bi.Name, expr.Location
+		}
+	}
+
+	return name, loc
+}
+
+// errorParensCannotWrapBody reports `(...)` holding expressions rather than a value.
+func (p *Parser) errorParensCannotWrapBody(loc *Location, braces []byte, prefix string) {
+	p.hint(fmt.Sprintf("drop the parens to keep the body: `%s%s`", prefix, braces))
+	p.error(loc, "`(...)` in an operand position cannot contain a body")
+}
+
+func (p *Parser) errorAmbiguousUnionBody(loc *Location, braceOffset int, body Body, prefix string) {
+	braces := p.s.Text(braceOffset, p.s.lastEnd)
+
+	// Parenthesizing only the union keeps any trailing expressions of the body.
+	union := util.ByteSliceToString(braces)
+	if e := body[0].Location; e != nil {
+		if rel := e.Offset - braceOffset; rel > 0 && rel+len(e.Text) <= len(braces) {
+			union = fmt.Sprintf("%s(%s)%s", braces[:rel], e.Text, braces[rel+len(e.Text):])
+		}
+	}
+
+	p.hint(fmt.Sprintf("write `%s(%s)` for the comprehension, or `%s%s` for the set union",
+		prefix, braces, prefix, union))
+	p.error(loc, "ambiguous `{ ... | ... }` operand: read as a body holding a set-union expression, not as a comprehension")
 }
 
 // isLogicalBody reports whether b is a single-expression body wrapping a
@@ -1820,7 +2199,7 @@ func (p *Parser) expectRParen() bool {
 // operands starting at the current `(`.
 //
 // operandContext reports whether the `(` is already an operand of `and`/`or`/`not`.
-func (p *Parser) parseLogicalGroup(operandContext bool) (Body, bool, *Location, bool) {
+func (p *Parser) parseLogicalGroup(operandContext bool, prefix string) (Body, bool, *Location, bool) {
 	if !p.enter() {
 		return nil, false, nil, true
 	}
@@ -1839,17 +2218,10 @@ func (p *Parser) parseLogicalGroup(operandContext bool) (Body, bool, *Location, 
 		return nil, false, nil, false
 	}
 
-	// A leading `{` is a body only in an operand context; otherwise it's an
-	// object/set literal and we backtrack to the term parser.
-	braceLead := p.s.tok == tokens.LBrace
-
-	lhsBody, lhsExplicit, lhsLoc := p.parseLogicalOperand()
+	lhsBody, lhsExplicit, lhsLoc := p.parseLogicalOperand("")
 	if lhsBody == nil {
-		// An empty `{}` operand (e.g. `not ({})`) is a body error.
-		if operandContext && braceLead {
-			return nil, false, nil, true
-		}
-
+		// Parens are not an operand, so a `{...}` that can't be a body is a value:
+		// restore and let the term parser read it, e.g. `not ({})` is an empty object.
 		p.restore(s)
 
 		return nil, false, nil, false
@@ -1899,16 +2271,22 @@ func (p *Parser) parseLogicalGroup(operandContext bool) (Body, bool, *Location, 
 		return nil, false, nil, false
 
 	case lhsExplicit:
-		// `({ body })`
-		if !p.expectRParen() {
+		// `({ body })`: parens don't wrap a body. Without a top-level `and`/`or`
+		// -- handled above -- the braces are a value, so restore and let the term
+		// parser read them.
+		braces := p.s.Text(lhsLoc.Offset, p.s.lastEnd)
+		p.restore(s)
+
+		probe := p.save()
+		p.scan() // consume `(`
+		term := p.parseTerm()
+		p.restore(probe)
+
+		if term == nil {
+			p.errorParensCannotWrapBody(openLoc, braces, prefix)
 			return nil, false, nil, true
 		}
 
-		if operandContext || p.s.tok == tokens.LogicalAnd || p.s.tok == tokens.LogicalOr {
-			return lhsBody, true, p.extendLoc(openLoc), true
-		}
-
-		p.restore(s)
 		return nil, false, nil, false
 
 	case isLogicalBody(lhsBody):
@@ -2064,7 +2442,7 @@ func (p *Parser) parseTermIn(lhs *Term, keyVal bool, offset int) *Term {
 			p.scan()
 			if mhs := p.parseTermRelation(nil, offset); mhs != nil {
 
-				if op := p.parseTermOpName(memberWithKeyRef, tokens.In); op != nil {
+				if op := p.parseTermOpName(Interned.Refs.MemberWithKey, tokens.In); op != nil {
 					if rhs := p.parseTermRelation(nil, p.s.loc.Offset); rhs != nil {
 						call := p.setLoc(CallTerm(op, lhs, mhs, rhs), lhs.Location, offset, p.s.lastEnd)
 						switch p.s.tok {
@@ -2081,7 +2459,7 @@ func (p *Parser) parseTermIn(lhs *Term, keyVal bool, offset int) *Term {
 
 		_ = scanAheadRef(p)
 
-		if op := p.parseTermOpName(memberRef, tokens.In); op != nil {
+		if op := p.parseTermOpName(Interned.Refs.Member, tokens.In); op != nil {
 			if rhs := p.parseTermRelation(nil, p.s.loc.Offset); rhs != nil {
 				call := p.setLoc(CallTerm(op, lhs, rhs), lhs.Location, offset, p.s.lastEnd)
 				switch p.s.tok {
@@ -2237,6 +2615,10 @@ func (p *Parser) parseTerm() *Term {
 
 	var term *Term
 	var unaryMinusLoc *Location
+
+	// Check if an `and`/`or` token is actually a function call (`&`/`|` set built-ins).
+	scanAheadLogicalCall(p)
+
 	switch p.s.tok {
 	case tokens.Null:
 		term = NullTerm().SetLocation(p.s.Loc())
@@ -2289,7 +2671,7 @@ func (p *Parser) parseTerm() *Term {
 
 	term = p.parseTermFinish(term, false)
 	if unaryMinusLoc != nil && term != nil {
-		zero := IntNumberTerm(0).SetLocation(unaryMinusLoc)
+		zero := NewTerm(internedIntNumberValue(0)).SetLocation(unaryMinusLoc)
 		term = p.setLoc(Minus.Call(zero, term), unaryMinusLoc, unaryMinusLoc.Offset, p.s.lastEnd)
 	}
 	p.parsedTermCachePush(term, s0)
@@ -2356,7 +2738,6 @@ func (p *Parser) parseNumber() *Term {
 		p.scan()
 		switch p.s.tok {
 		case tokens.Number, tokens.Dot:
-			break
 		default:
 			p.illegal("expected number")
 			return nil
@@ -2390,23 +2771,22 @@ func (p *Parser) parseNumber() *Term {
 
 	// Ensure that the number is valid
 	s := prefix + p.s.lit
-	f, ok := new(big.Float).SetString(s)
-	if !ok {
-		p.illegal("invalid float")
+	switch err := validateNumber(s); err {
+	case nil:
+	case errNumberTooBig:
+		p.error(p.s.Loc(), err.Error())
+		return nil
+	default:
+		p.illegal("%v", err)
 		return nil
 	}
 
-	// Put limit on size of exponent to prevent non-linear cost of String()
-	// function on big.Float from causing denial of service: https://github.com/golang/go/issues/11068
-	//
-	// n == sign * mantissa * 2^exp
-	// 0.5 <= mantissa < 1.0
-	//
-	// The limit is arbitrary.
-	exp := f.MantExp(nil)
-	if exp > 1e5 || exp < -1e5 || f.IsInf() { // +/- inf, exp is 0
-		p.error(p.s.Loc(), "number too big")
-		return nil
+	loc.Text = p.s.Text(loc.Offset, p.s.tokEnd)
+
+	if prefix == "" && len(s) < 4 {
+		if term := InternedIntNumberTermFromString(s); term != nil {
+			return &Term{Value: term.Value, Location: loc}
+		}
 	}
 
 	// Note: Use the original string, do *not* round trip from
@@ -2416,7 +2796,7 @@ func (p *Parser) parseNumber() *Term {
 
 func (p *Parser) parseString() *Term {
 	if p.s.lit[0] == '"' {
-		if p.s.lit == "\"\"" {
+		if p.s.lit == `""` {
 			return NewTerm(InternedEmptyStringValue).SetLocation(p.s.Loc())
 		}
 
@@ -2467,9 +2847,23 @@ func templateStringPartToStringLiteral(tok tokens.Token, lit string) (string, er
 }
 
 func (p *Parser) parseTemplateString(multiLine bool) *Term {
+	numErrors := len(p.s.errors)
+
+	term := p.parseTemplateStringParts(multiLine)
+	if term == nil && len(p.s.errors) > numErrors {
+		// Report only the first error of a template string that fails to
+		// parse, and none of the follow-ups from the callers.
+		p.s.errors = p.s.errors[:numErrors+1]
+		p.s.templateStringFailed = true
+	}
+
+	return term
+}
+
+func (p *Parser) parseTemplateStringParts(multiLine bool) *Term {
 	loc := p.s.Loc()
 
-	if !p.po.Capabilities.ContainsFeature(FeatureTemplateStrings) {
+	if !p.po.Capabilities.ContainsFeatureAt(FeatureTemplateStrings, p.po.EffectiveRegoVersion()) {
 		p.errorf(loc, "template strings are not supported by current capabilities")
 		return nil
 	}
@@ -2496,9 +2890,17 @@ func (p *Parser) parseTemplateString(multiLine bool) *Term {
 		p.scan()
 		numCommentsAfter := len(p.s.comments)
 
+		if p.s.tok == tokens.RBrace {
+			p.error(p.s.Loc(), "empty template-string expression")
+			return nil
+		}
+
+		numErrors := len(p.s.errors)
 		expr := p.parseLiteral()
 		if expr == nil {
-			p.error(p.s.Loc(), "invalid template-string expression")
+			if len(p.s.errors) == numErrors {
+				p.error(p.s.Loc(), "invalid template-string expression")
+			}
 			return nil
 		}
 
@@ -2864,12 +3266,14 @@ func (p *Parser) parseObject(k *Term, potentialComprehension bool) *Term {
 		return nil
 	}
 
-	potentialRelation := true
 	if potentialComprehension {
 		switch p.s.tok {
 		case tokens.RBrace, tokens.Comma:
-			potentialRelation = false
-			fallthrough
+			// This is the only parse available, so return its result as-is:
+			// backtracking would drop the errors reported here in favour of a
+			// "non-terminated object" pointing at the value we just parsed
+			// rather than at the offending token.
+			return p.parseObjectFinish(k, v, true)
 		case tokens.Or:
 			if term := p.parseObjectFinish(k, v, true); term != nil {
 				return term
@@ -2879,16 +3283,14 @@ func (p *Parser) parseObject(k *Term, potentialComprehension bool) *Term {
 
 	p.restore(s)
 
-	if potentialRelation {
-		v := p.parseTermInfixCallInList()
-		if v == nil {
-			return nil
-		}
+	v = p.parseTermInfixCallInList()
+	if v == nil {
+		return nil
+	}
 
-		switch p.s.tok {
-		case tokens.RBrace, tokens.Comma:
-			return p.parseObjectFinish(k, v, false)
-		}
+	switch p.s.tok {
+	case tokens.RBrace, tokens.Comma:
+		return p.parseObjectFinish(k, v, false)
 	}
 
 	p.illegal("non-terminated object")
@@ -3014,7 +3416,7 @@ func (p *Parser) parseVar() *Term {
 		return NewTerm(p.genwildcard()).SetLocation(p.s.Loc())
 	}
 
-	return VarTerm(p.s.lit).SetLocation(p.s.Loc())
+	return NewTerm(InternedVarValue(p.s.lit)).SetLocation(p.s.Loc())
 }
 
 func (p *Parser) genwildcard() Value {
@@ -3049,17 +3451,21 @@ func writeHints(msg *strings.Builder, hints []string) {
 }
 
 func (p *Parser) error(loc *location.Location, reason string) {
-	msg := reason
+	if p.s.templateStringFailed {
+		p.s.hints = nil
+		return
+	}
+
 	if len(p.s.hints) > 0 {
 		sb := &strings.Builder{}
 		sb.WriteString(reason)
 		writeHints(sb, p.s.hints)
-		msg = sb.String()
+		reason = sb.String()
 	}
 
 	p.s.errors = append(p.s.errors, &Error{
 		Code:     ParseErr,
-		Message:  msg,
+		Message:  reason,
 		Location: loc,
 		Details:  newParserErrorDetail(p.s.s.Bytes(), loc.Offset),
 	})
@@ -3067,6 +3473,11 @@ func (p *Parser) error(loc *location.Location, reason string) {
 }
 
 func (p *Parser) errorf(loc *location.Location, f string, a ...any) {
+	if p.s.templateStringFailed {
+		p.s.hints = nil
+		return
+	}
+
 	msg := &strings.Builder{}
 	fmt.Fprintf(msg, f, a...)
 
@@ -3111,8 +3522,6 @@ func (p *Parser) illegalToken() {
 	p.illegal("")
 }
 
-var noScanOptions []scanner.ScanOption
-
 func (p *Parser) scan() {
 	p.doScan(true, noScanOptions...)
 }
@@ -3143,11 +3552,10 @@ func (p *Parser) doScan(skipws bool, scanOpts ...scanner.ScanOption) {
 		p.s.loc.Text = p.s.Text(pos.Offset, pos.End)
 		p.s.loc.Tabs = pos.Tabs
 
-		for _, err := range errs {
-			p.error(p.s.Loc(), err.Message)
-		}
-
 		if len(errs) > 0 {
+			for _, err := range errs {
+				p.error(p.s.Loc(), err.Message)
+			}
 			p.s.tok = tokens.Illegal
 		}
 
@@ -3164,17 +3572,28 @@ func (p *Parser) doScan(skipws bool, scanOpts ...scanner.ScanOption) {
 			break
 		}
 
-		// For backwards compatibility leave a nil
-		// Text value if there is no text rather than
-		// an empty string.
-		var commentText []byte
-		if len(p.s.lit) > 1 {
-			commentText = []byte(p.s.lit[1:])
+		var comment *Comment
+		if len(p.s.loc.Text) != 0 {
+			// if location has text, use that to avoid allocating for string->[]byte
+			comment = NewComment(commentFromLocText(p.s.loc.Text[1:]))
+		} else {
+			comment = NewComment([]byte(p.s.lit[1:]))
 		}
-		comment := NewComment(commentText)
 		comment.SetLoc(p.s.Loc())
 		p.s.comments = append(p.s.comments, comment)
 	}
+}
+
+func commentFromLocText(commentText []byte) []byte {
+	l := len(commentText)
+	if l == 1 && commentText[0] == '\r' {
+		commentText, l = nil, 0 // special case - remove lone '\r'
+	}
+	for l > 1 && commentText[l-1] == '\r' { // trim trailing '\r' until the last char
+		commentText = commentText[:l-1]
+		l--
+	}
+	return commentText
 }
 
 func (p *Parser) save() *state {
@@ -3193,6 +3612,13 @@ func setLocRecursive(x any, loc *location.Location) {
 		n.SetLoc(loc)
 		return false
 	})
+}
+
+// avoid allocating body -> any boxing
+func setLocRecursiveBody(body Body, loc *location.Location) {
+	for _, expr := range body {
+		setLocRecursive(expr, loc)
+	}
 }
 
 func (p *Parser) setLoc(term *Term, loc *location.Location, offset, end int) *Term {
@@ -3446,15 +3872,18 @@ func (b *metadataParser) Parse() (result *Annotations, err error) {
 	}
 
 	result.Location = b.loc
+	if result.Location == nil {
+		return result, err
+	}
 
 	// recreate original text of entire metadata block for location text attribute
-	original := bytes.TrimSuffix(b.buf.Bytes(), newlineBytes)
-	numLines := bytes.Count(original, newlineBytes) + 1
+	original := bytes.TrimSuffix(b.buf.Bytes(), []byte("\n"))
+	numLines := bytes.Count(original, []byte("\n")) + 1
 	preAlloc := len("# METADATA\n") + len(original) + numLines*2 // '# ' prefix added per line
 
 	result.Location.Text = append(make([]byte, 0, preAlloc), "# METADATA\n"...)
 
-	for line := range bytes.SplitAfterSeq(original, newlineBytes) {
+	for line := range bytes.SplitAfterSeq(original, []byte("\n")) {
 		result.Location.Text = append(result.Location.Text, "# "...)
 		result.Location.Text = append(result.Location.Text, line...)
 	}
@@ -3486,7 +3915,7 @@ func augmentYamlError(err error, comments []*Comment) error {
 
 			invalidSpaces = append(invalidSpaces, fmt.Sprintf("%+q", r))
 		}
-		if len(invalidSpaces) > 0 {
+		if len(invalidSpaces) > 0 && comment.Location != nil {
 			err = fmt.Errorf(
 				"%s\n  Hint: on line %d, symbol(s) %v immediately following a"+
 					" key/value separator ':' is not a legal yaml space character",
@@ -3613,7 +4042,7 @@ func parseAuthorString(s string) (*AuthorAnnotation, error) {
 		strings.HasSuffix(trailing, emailSuffix) {
 		email = trailing[len(emailPrefix):]
 		email = email[:len(email)-len(emailSuffix)]
-		namePartCount -= 1
+		namePartCount--
 	}
 
 	name := strings.Join(parts[0:namePartCount], " ")
@@ -3652,11 +4081,7 @@ func convertYAMLMapKeyTypes(x any, path []string) (any, error) {
 
 // futureKeywords is the source of truth for future keywords that will
 // eventually become standard keywords inside of Rego.
-var futureKeywords = map[string]tokens.Token{
-	"not": tokens.Not,
-	"and": tokens.LogicalAnd,
-	"or":  tokens.LogicalOr,
-}
+var futureKeywords = map[string]tokens.Token{}
 
 // futureKeywordsV0 is the source of truth for future keywords that were
 // not yet a standard part of Rego in v0, and required importing.
@@ -3667,16 +4092,34 @@ var futureKeywordsV0 = map[string]tokens.Token{
 	"if":       tokens.If,
 }
 
+// futureKeywordsV1 is the source of truth for future keywords in v1
+var futureKeywordsV1 = map[string]tokens.Token{
+	"not": tokens.Not,
+	"and": tokens.LogicalAnd,
+	"or":  tokens.LogicalOr,
+}
+
+var futureKeywordsV2 = map[string]tokens.Token{}
+
 var allFutureKeywords map[string]tokens.Token
+
+// futureKeywordsForBaseline returns the future keywords a module parsed at baseline v can import.
+func futureKeywordsForBaseline(v RegoVersion) map[string]tokens.Token {
+	switch v {
+	case RegoV1:
+		return futureKeywordsV1
+	case RegoV2:
+		return futureKeywordsV2
+	default:
+		return allFutureKeywords
+	}
+}
 
 // experimentalFutureKeywords are future keywords that exist in the parser but are
 // intentionally hidden from the default capabilities advertisement.
 // They are only activated when a policy imports them AND the active
-// capabilities explicitly list them.
-var experimentalFutureKeywords = map[string]struct{}{
-	"and": {},
-	"or":  {},
-}
+// capabilities explicitly list them. There are currently none.
+var experimentalFutureKeywords = map[string]struct{}{}
 
 var allFutureKeywordTokens map[tokens.Token]struct{}
 
@@ -3696,7 +4139,10 @@ func IsFutureKeywordForRegoVersion(s string, v RegoVersion) bool {
 	case RegoV0, RegoV0CompatV1:
 		_, yes = futureKeywordsV0[s]
 	case RegoV1:
-		_, yes = futureKeywords[s]
+		_, yes = futureKeywordsV1[s]
+	case RegoV2:
+		// v2 currently has no future keywords
+		return false
 	}
 
 	return yes
@@ -3716,7 +4162,7 @@ func (p *Parser) futureImport(imp *Import, allowedFutureKeywords map[string]toke
 	}
 
 	if imp.Alias != "" {
-		p.errorf(imp.Path.Location, "`future` imports cannot be aliased")
+		p.errorf(imp.AliasLocation, "`future` imports cannot be aliased")
 		return
 	}
 
@@ -3731,36 +4177,41 @@ func (p *Parser) futureImport(imp *Import, allowedFutureKeywords map[string]toke
 			return
 		}
 		keyword := string(kw)
-		_, ok = allowedFutureKeywords[keyword]
-		if !ok {
-			sort.Strings(kwds) // so the error message is stable
-			p.errorf(imp.Path.Location, "unexpected keyword, must be one of %v", kwds)
+		if _, ok = allowedFutureKeywords[keyword]; !ok {
+			p.errorf(imp.Path.Location, "unexpected keyword, must be one of %v", util.Sorted(kwds))
 			return
-		}
-
-		if keyword == "not" {
-			p.notBodies = true
 		}
 
 		kwds = []string{keyword} // overwrite
 	}
 
 	for _, kw := range kwds {
+		if kw == "not" {
+			p.notBodies = true
+		}
 		p.s.s.AddKeyword(kw, allowedFutureKeywords[kw])
 	}
 }
 
+func (p *Parser) regoImport(imp *Import) {
+	switch path := imp.Path.Value.(Ref); {
+	case RegoV1CompatibleRef.Equal(path):
+		p.regoV1Import(imp)
+	case RegoV2CompatibleRef.Equal(path):
+		p.regoV2Import(imp)
+	default:
+		p.errorf(imp.Path.Location, "invalid import `%s`, must be one of: `%s`, `%s`", path, RegoV1CompatibleRef, RegoV2CompatibleRef)
+	}
+}
+
 func (p *Parser) regoV1Import(imp *Import) {
-	if !p.po.Capabilities.ContainsFeature(FeatureRegoV1Import) && !p.po.Capabilities.ContainsFeature(FeatureRegoV1) {
+	if !p.po.Capabilities.ContainsFeature(FeatureRegoV1Import) && !p.po.Capabilities.ContainsFeature(FeatureRegoV1) && !p.po.Capabilities.ContainsFeature(FeatureRegoV2) {
 		p.errorf(imp.Path.Location, "invalid import, `%s` is not supported by current capabilities", RegoV1CompatibleRef)
 		return
 	}
 
-	path := imp.Path.Value.(Ref)
-
-	// v1 is only valid option
-	if len(path) == 1 || !path[1].Equal(RegoV1CompatibleRef[1]) || len(path) > 2 {
-		p.errorf(imp.Path.Location, "invalid import `%s`, must be `%s`", path, RegoV1CompatibleRef)
+	if imp.Alias != "" {
+		p.errorf(imp.AliasLocation, "`rego` imports cannot be aliased")
 		return
 	}
 
@@ -3769,23 +4220,40 @@ func (p *Parser) regoV1Import(imp *Import) {
 		return
 	}
 
-	if imp.Alias != "" {
-		p.errorf(imp.Path.Location, "`rego` imports cannot be aliased")
+	p.addKeywords(futureKeywordsV0)
+}
+
+func (p *Parser) regoV2Import(imp *Import) {
+	if !p.po.Capabilities.ContainsFeature(FeatureRegoV2Import) && !p.po.Capabilities.ContainsFeature(FeatureRegoV2) {
+		p.errorf(imp.Path.Location, "invalid import, `%s` is not supported by current capabilities", RegoV2CompatibleRef)
 		return
 	}
 
-	// import all future keywords with the rego.v1 import
-	kwds := util.Keys(futureKeywordsV0)
+	if imp.Alias != "" {
+		p.errorf(imp.AliasLocation, "`rego` imports cannot be aliased")
+		return
+	}
 
-	p.s.s.SetRegoV1Compatible()
-	for _, kw := range kwds {
-		p.s.s.AddKeyword(kw, futureKeywordsV0[kw])
+	if p.po.EffectiveRegoVersion() == RegoV2 {
+		// We're parsing for Rego v2, where the 'rego.v2' import is a no-op.
+		return
+	}
+
+	p.addKeywords(futureKeywordsV0)
+	p.addKeywords(futureKeywordsV1)
+	p.notBodies = true
+}
+
+func (p *Parser) addKeywords(keywords map[string]tokens.Token) {
+	for kw, tok := range keywords {
+		p.s.s.AddKeyword(kw, tok)
 	}
 }
 
 func init() {
 	allFutureKeywords = map[string]tokens.Token{}
 	maps.Copy(allFutureKeywords, futureKeywords)
+	maps.Copy(allFutureKeywords, futureKeywordsV1)
 	maps.Copy(allFutureKeywords, futureKeywordsV0)
 
 	allFutureKeywordTokens = make(map[tokens.Token]struct{}, len(allFutureKeywords))
