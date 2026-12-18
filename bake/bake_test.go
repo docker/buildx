@@ -611,6 +611,34 @@ target "webapp" {
 	})
 }
 
+func TestOutputModifiersAfterOutputOverride(t *testing.T) {
+	fp := File{
+		Name: "docker-bake.hcl",
+		Data: []byte(`target "app" {}`),
+	}
+	tests := []struct {
+		name      string
+		overrides []string
+		want      []string
+	}{
+		{"push false last", []string{"app.output=type=registry", "app.push=false"}, []string{}},
+		{"push false first", []string{"app.push=false", "app.output=type=registry"}, []string{}},
+		{"push true last", []string{"app.output=type=image", "app.push=true"}, []string{"type=image,push=true"}},
+		{"push true first", []string{"app.push=true", "app.output=type=image"}, []string{"type=image,push=true"}},
+		{"load last", []string{"app.output=type=registry", "app.load=true"}, []string{"type=docker", "type=registry"}},
+		{"load first", []string{"app.load=true", "app.output=type=registry"}, []string{"type=docker", "type=registry"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			for range 20 {
+				m, _, err := ReadTargets(context.TODO(), []File{fp}, []string{"app"}, test.overrides, nil, nil, &EntitlementConf{})
+				require.NoError(t, err)
+				require.Equal(t, test.want, stringify(m["app"].Outputs))
+			}
+		})
+	}
+}
+
 func TestPushOverride(t *testing.T) {
 	t.Run("empty output", func(t *testing.T) {
 		fp := File{
