@@ -417,12 +417,12 @@ github.com/moby/policy-helpers v0.0.0-20261111163703-6acab594b423 h1:xb6LvBzm71F
 github.com/moby/policy-helpers v0.0.0-20261111163703-6acab594b423/go.mod h1:hNMdiq4WjSmuyvy8lWcflH6erzSg/MgZlFyM7vC7Z2c=
 github.com/moby/spdystream v0.5.1 h1:9sNYeYZUcci9R6/w7KDaFWEWeV4LStVG78Mpyq/Zm/Y=
 github.com/moby/spdystream v0.5.1/go.mod h1:xBAYlnt/ay+11ShkdFKNAG7LsyK/tmNBVvVOwrfMgdI=
-github.com/moby/sys/atomicwriter v0.1.0 h1:kw5D/EqkBwsBFi0ss9v1VG3wIkVhzGvLklJ+w3A14Sw=
-github.com/moby/sys/atomicwriter v0.1.0/go.mod h1:Ul8oqv2ZMNHOceF643P6FKPXeCmYtlQMvpizfsSoaWs=
+github.com/moby/sys/atomicwriter v0.2.0 h1:2d+QpOVc+Wnqt496yvvtLr9FPBFL89paD8NcAuIsoeg=
+github.com/moby/sys/atomicwriter v0.2.0/go.mod h1:XvZenpArMsDJm+6Im+anFZ4Tm8zIiUyrZE6swg4krL4=
 github.com/moby/sys/mountinfo v0.8.0 h1:H3rzJuzuDYzxUQGOpEESXGXYQkVtifvY1djF196kGKA=
 github.com/moby/sys/mountinfo v0.8.0/go.mod h1:5BQWZsv4jjiz+PnFRoVCAWsBGaXcx6Fm6Zh18ZQV86w=
-github.com/moby/sys/sequential v0.7.0 h1:ASQNGNROJSuOO6LL6bPHbKvuZu6NU8P4ldPWk31zj/8=
-github.com/moby/sys/sequential v0.7.0/go.mod h1:NfSTAp6V3fw4tmkD62PEcOKeZKquXT8VKCkf7aVR79o=
+github.com/moby/sys/sequential v0.8.0 h1:ourskIk8mqe/kufj+VQq8VisLBdbpdY68m8/TdsKWcI=
+github.com/moby/sys/sequential v0.8.0/go.mod h1:4hbhZYf4lYsyJhJH+xbvfaQyl3LgVbnC+EwYMj12UAs=
 github.com/moby/sys/signal v0.7.1 h1:PrQxdvxcGijdo6UXXo/lU/TvHUWyPhj7UOpSo8tuvk0=
 github.com/moby/sys/signal v0.7.1/go.mod h1:Se1VGehYokAkrSQwL4tDzHvETwUZlnY7S5XtQ50mQp8=
 github.com/moby/sys/user v0.5.0 h1:5+S4lyoavGyX1DGs68NW8xpx48T9+a7ogSUc0KjZg8Y=

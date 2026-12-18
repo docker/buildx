@@ -849,14 +849,14 @@ github.com/moby/policy-helpers/types
 ## explicit; go 1.13
 github.com/moby/spdystream
 github.com/moby/spdystream/spdy
-# github.com/moby/sys/atomicwriter v0.1.0
-## explicit; go 1.18
+# github.com/moby/sys/atomicwriter v0.2.0
+## explicit; go 1.24.0
 github.com/moby/sys/atomicwriter
 # github.com/moby/sys/mountinfo v0.8.0
 ## explicit; go 1.24
 github.com/moby/sys/mountinfo
 github.com/moby/sys/mountinfo/internal/sys
-# github.com/moby/sys/sequential v0.7.0
+# github.com/moby/sys/sequential v0.8.0
 ## explicit; go 1.24.0
 github.com/moby/sys/sequential
 # github.com/moby/sys/signal v0.7.1
