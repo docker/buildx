@@ -16,7 +16,6 @@ import (
 	"github.com/docker/buildx/driver"
 	"github.com/docker/buildx/replay"
 	"github.com/docker/buildx/util/buildflags"
-	"github.com/docker/buildx/util/cobrautil/completion"
 	"github.com/docker/buildx/util/platformutil"
 	"github.com/docker/buildx/util/progress"
 	"github.com/docker/cli/cli"
@@ -51,7 +50,7 @@ func buildCmd(dockerCli command.Cli, rootOpts RootOptions) *cobra.Command {
 			opts.builder = *rootOpts.Builder
 			return runBuild(cmd, dockerCli, &opts, args[0])
 		},
-		ValidArgsFunction:     completion.Disable,
+		ValidArgsFunction:     cobra.NoFileCompletions,
 		DisableFlagsInUseLine: true,
 	}
 

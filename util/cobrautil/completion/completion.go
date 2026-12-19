@@ -10,10 +10,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func Disable(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	return nil, cobra.ShellCompDirectiveNoSpace
-}
-
 func BakeTargets(files []string) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		f, err := bake.ReadLocalFiles(files, nil, nil)

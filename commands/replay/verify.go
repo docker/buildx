@@ -3,7 +3,6 @@ package replay
 import (
 	"github.com/docker/buildx/replay"
 	"github.com/docker/buildx/util/buildflags"
-	"github.com/docker/buildx/util/cobrautil/completion"
 	"github.com/docker/cli/cli"
 	"github.com/docker/cli/cli/command"
 	"github.com/moby/buildkit/util/progress/progressui"
@@ -29,7 +28,7 @@ func verifyCmd(dockerCli command.Cli, rootOpts RootOptions) *cobra.Command {
 			opts.builder = *rootOpts.Builder
 			return runVerify(cmd, dockerCli, &opts, args[0])
 		},
-		ValidArgsFunction:     completion.Disable,
+		ValidArgsFunction:     cobra.NoFileCompletions,
 		DisableFlagsInUseLine: true,
 		// Hidden until the comparison is reliable: builder cache reuse can
 		// make a non-reproducible build compare equal.
