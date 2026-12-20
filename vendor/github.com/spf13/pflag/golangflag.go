@@ -67,6 +67,11 @@ func (v *flagValueWrapper) Type() string {
 	return v.flagType
 }
 
+func (v *flagValueWrapper) IsBoolFlag() bool {
+	b, ok := v.inner.(goBoolFlag)
+	return ok && b.IsBoolFlag()
+}
+
 // PFlagFromGoFlag will return a *pflag.Flag given a *flag.Flag
 // If the *flag.Flag.Name was a single character (ex: `v`) it will be accessiblei
 // with both `-v` and `--v` in flags. If the golang flag was more than a single
@@ -85,7 +90,7 @@ func PFlagFromGoFlag(goflag *goflag.Flag) *Flag { //nolint:revive // ignore "fun
 	if len(flag.Name) == 1 {
 		flag.Shorthand = flag.Name
 	}
-	if fv, ok := goflag.Value.(goBoolFlag); ok && fv.IsBoolFlag() {
+	if isNoOptBoolValue(flag.Value) {
 		flag.NoOptDefVal = "true"
 	}
 	return flag
@@ -126,6 +131,9 @@ func (f *FlagSet) CopyToGoFlagSet(newSet *goflag.FlagSet) {
 		}
 
 		switch value := flag.Value.(type) {
+		case *flagValueWrapper:
+			// Go checks the original value for optional interfaces such as flag.Getter and IsBoolFlag.
+			newSet.Var(value.inner, flag.Name, usage)
 		case *stringValue:
 			newSet.StringVar((*string)(value), flag.Name, *(*string)(value), usage)
 		case *intValue:
