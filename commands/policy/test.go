@@ -40,8 +40,14 @@ func testCmd(dockerCli command.Cli, rootOpts RootOptions) *cobra.Command {
 			return runTest(cmd.Context(), cmd.OutOrStdout(), args[0], opts)
 		},
 	}
-	cmd.Flags().StringVar(&opts.Run, "run", "", "Run only tests with name containing this substring")
-	cmd.Flags().StringVar(&opts.Filename, "filename", "Dockerfile", "Name of the Dockerfile to validate")
+	flags := cmd.Flags()
+
+	flags.StringVar(&opts.Run, "run", "", "Run only tests with name containing this substring")
+	flags.StringVarP(&opts.Filename, "file", "f", "Dockerfile", "Policy filename to validate")
+
+	// Deprecated: use --file instead
+	flags.StringVar(&opts.Filename, "filename", "Dockerfile", "Policy filename to validate")
+	flags.MarkHidden("filename")
 	return cmd
 }
 
