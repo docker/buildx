@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	remoteutil "github.com/docker/buildx/driver/remote/util"
+	"github.com/docker/buildx/util/cobrautil/completion"
 	"github.com/docker/buildx/util/desktop"
 	"github.com/docker/cli/cli/command"
 	"github.com/pkg/browser"
@@ -130,6 +131,7 @@ func importCmd(dockerCli command.Cli, _ RootOptions) *cobra.Command {
 
 	flags := cmd.Flags()
 	flags.StringArrayVarP(&options.file, "file", "f", nil, "Import from a file path")
+	_ = cmd.RegisterFlagCompletionFunc("file", completion.FileNames())
 
 	return cmd
 }

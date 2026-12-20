@@ -658,6 +658,8 @@ func bakeCmd(dockerCli command.Cli, rootOpts *rootOptions) *cobra.Command {
 	flags := cmd.Flags()
 
 	flags.StringArrayVarP(&options.files, "file", "f", []string{}, "Build definition file")
+	_ = cmd.RegisterFlagCompletionFunc("file", completion.FileNames())
+
 	flags.BoolVar(&options.exportLoad, "load", false, `Shorthand for "--set=*.output=type=docker". Conditional.`)
 	flags.BoolVar(&options.exportPush, "push", false, `Shorthand for "--set=*.output=type=registry". Conditional.`)
 	flags.StringVar(&options.sbom, "sbom", "", `Shorthand for "--set=*.attest=type=sbom"`)
@@ -683,7 +685,7 @@ func bakeCmd(dockerCli command.Cli, rootOpts *rootOptions) *cobra.Command {
 	flags.MarkHidden("list-variables")
 	flags.MarkDeprecated("list-variables", "list-variables is deprecated, use list=variables instead")
 
-	commonBuildFlags(&cFlags, flags)
+	commonBuildFlags(cmd, &cFlags)
 
 	return cmd
 }

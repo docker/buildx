@@ -11,6 +11,7 @@ import (
 	"github.com/docker/buildx/policy"
 	"github.com/docker/buildx/store/storeutil"
 	"github.com/docker/buildx/util/cobrautil"
+	"github.com/docker/buildx/util/cobrautil/completion"
 	"github.com/docker/buildx/util/confutil"
 	"github.com/docker/cli/cli"
 	"github.com/docker/cli/cli/command"
@@ -118,7 +119,10 @@ func createCmd(dockerCli command.Cli) *cobra.Command {
 
 	// we allow for both "--config" and "--buildkitd-config", although the latter is the recommended way to avoid ambiguity.
 	flags.StringVar(&options.buildkitdConfigFile, "buildkitd-config", "", "BuildKit daemon config file")
+	_ = cmd.RegisterFlagCompletionFunc("buildkitd-config", completion.FileNames())
+
 	flags.StringVar(&options.buildkitdConfigFile, "config", "", "BuildKit daemon config file")
+	_ = cmd.RegisterFlagCompletionFunc("config", completion.FileNames())
 	flags.MarkHidden("config")
 
 	flags.BoolVar(&options.bootstrap, "bootstrap", false, "Boot builder after creation")

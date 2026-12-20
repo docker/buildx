@@ -9,6 +9,7 @@ import (
 	"github.com/containerd/platforms"
 	"github.com/docker/buildx/builder"
 	"github.com/docker/buildx/localstate"
+	"github.com/docker/buildx/util/cobrautil/completion"
 	"github.com/docker/buildx/util/confutil"
 	"github.com/docker/buildx/util/desktop/bundle"
 	"github.com/docker/cli/cli/command"
@@ -180,6 +181,8 @@ func exportCmd(dockerCli command.Cli, rootOpts RootOptions) *cobra.Command {
 
 	flags := cmd.Flags()
 	flags.StringVarP(&options.output, "output", "o", "", "Output file path")
+	_ = cmd.RegisterFlagCompletionFunc("output", completion.FileNames())
+
 	flags.BoolVar(&options.all, "all", false, "Export all build records for the builder")
 	flags.BoolVar(&options.finalize, "finalize", false, "Ensure build records are finalized before exporting")
 

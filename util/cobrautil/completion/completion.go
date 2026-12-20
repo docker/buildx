@@ -53,3 +53,16 @@ func BuilderNames(dockerCli command.Cli) cobra.CompletionFunc {
 		return filtered, cobra.ShellCompDirectiveNoFileComp
 	}
 }
+
+// ------------------------------------------------------------------------------------------------
+// Code below is taken from https://github.com/docker/cli/tree/v29.10.2/cli/command/completion
+// ------------------------------------------------------------------------------------------------
+
+// FileNames is a convenience function to use [cobra.ShellCompDirectiveDefault],
+// which indicates to let the shell perform its default behavior after
+// completions have been provided.
+func FileNames() cobra.CompletionFunc {
+	return func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+		return nil, cobra.ShellCompDirectiveDefault
+	}
+}

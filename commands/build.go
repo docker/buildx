@@ -26,6 +26,7 @@ import (
 	"github.com/docker/buildx/store/storeutil"
 	"github.com/docker/buildx/util/buildflags"
 	"github.com/docker/buildx/util/cobrautil"
+	"github.com/docker/buildx/util/cobrautil/completion"
 	"github.com/docker/buildx/util/confutil"
 	"github.com/docker/buildx/util/desktop"
 	"github.com/docker/buildx/util/dockerutil"
@@ -571,8 +572,10 @@ func buildCmd(dockerCli command.Cli, rootOpts *rootOptions, debugger debuggerOpt
 	flags.StringArrayVar(&options.contexts, "build-context", []string{}, "Additional build contexts (e.g., name=path)")
 
 	flags.StringVarP(&options.dockerfileName, "file", "f", "", `Name of the Dockerfile (default: "PATH/Dockerfile")`)
+	_ = cmd.RegisterFlagCompletionFunc("file", completion.FileNames())
 
 	flags.StringVar(&options.imageIDFile, "iidfile", "", "Write the image ID to a file")
+	_ = cmd.RegisterFlagCompletionFunc("iidfile", completion.FileNames())
 
 	flags.StringArrayVar(&options.labels, "label", []string{}, "Set metadata for an image")
 
@@ -668,7 +671,7 @@ func buildCmd(dockerCli command.Cli, rootOpts *rootOptions, debugger debuggerOpt
 	flags.BoolVar(&ignoreBool, "force-rm", false, "Always remove intermediate containers")
 	flags.MarkHidden("force-rm")
 
-	commonBuildFlags(cFlags, flags)
+	commonBuildFlags(cmd, cFlags)
 	return cmd
 }
 
@@ -680,11 +683,13 @@ type commonFlags struct {
 	pull         *bool
 }
 
-func commonBuildFlags(options *commonFlags, flags *pflag.FlagSet) {
+func commonBuildFlags(cmd *cobra.Command, options *commonFlags) {
+	flags := cmd.Flags()
 	options.noCache = flags.Bool("no-cache", false, "Do not use cache when building the image")
 	flags.StringVar(&options.progress, "progress", "auto", `Set type of progress output ("auto", "none", "plain", "quiet", "rawjson", "tty"). Use plain to show container output`)
 	options.pull = flags.Bool("pull", false, "Always attempt to pull all referenced images")
 	flags.StringVar(&options.metadataFile, "metadata-file", "", "Write build result metadata to a file")
+	_ = cmd.RegisterFlagCompletionFunc("metadata-file", completion.FileNames())
 }
 
 func checkWarnedFlags(f *pflag.Flag) {

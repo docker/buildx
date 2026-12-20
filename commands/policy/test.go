@@ -13,6 +13,7 @@ import (
 	"github.com/docker/buildx/builder"
 	"github.com/docker/buildx/policy"
 	"github.com/docker/buildx/util/cobrautil"
+	"github.com/docker/buildx/util/cobrautil/completion"
 	"github.com/docker/buildx/util/confutil"
 	"github.com/docker/buildx/util/dockerutil/dockerconfig"
 	"github.com/docker/buildx/util/sourcemeta"
@@ -44,9 +45,11 @@ func testCmd(dockerCli command.Cli, rootOpts RootOptions) *cobra.Command {
 
 	flags.StringVar(&opts.Run, "run", "", "Run only tests with name containing this substring")
 	flags.StringVarP(&opts.Filename, "file", "f", "Dockerfile", "Policy filename to validate")
+	_ = cmd.RegisterFlagCompletionFunc("file", completion.FileNames())
 
 	// Deprecated: use --file instead
 	flags.StringVar(&opts.Filename, "filename", "Dockerfile", "Policy filename to validate")
+	_ = cmd.RegisterFlagCompletionFunc("filename", completion.FileNames())
 	flags.MarkHidden("filename")
 	return cmd
 }
