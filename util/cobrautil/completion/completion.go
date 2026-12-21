@@ -10,14 +10,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// ValidArgsFn defines a completion func to be returned to fetch completion options
-type ValidArgsFn func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective)
-
-func Disable(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	return nil, cobra.ShellCompDirectiveNoSpace
-}
-
-func BakeTargets(files []string) ValidArgsFn {
+func BakeTargets(files []string) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		f, err := bake.ReadLocalFiles(files, nil, nil)
 		if err != nil {
@@ -40,7 +33,7 @@ func BakeTargets(files []string) ValidArgsFn {
 	}
 }
 
-func BuilderNames(dockerCli command.Cli) ValidArgsFn {
+func BuilderNames(dockerCli command.Cli) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		txn, release, err := storeutil.GetStore(dockerCli)
 		if err != nil {

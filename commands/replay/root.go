@@ -2,7 +2,6 @@ package replay
 
 import (
 	"github.com/docker/buildx/util/cobrautil"
-	"github.com/docker/buildx/util/cobrautil/completion"
 	"github.com/docker/cli/cli/command"
 	"github.com/spf13/cobra"
 )
@@ -45,7 +44,7 @@ func RootCmd(rootcmd *cobra.Command, dockerCli command.Cli, opts RootOptions) *c
 	cmd := &cobra.Command{
 		Use:               "replay",
 		Short:             "Replay a build from its provenance",
-		ValidArgsFunction: completion.Disable,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE:              rootcmd.RunE,
 
 		DisableFlagsInUseLine: true,
