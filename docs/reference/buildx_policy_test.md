@@ -9,7 +9,7 @@ Run policy tests
 |:----------------|:---------|:-------------|:---------------------------------------------------|
 | `--builder`     | `string` |              | Override the configured builder instance           |
 | `-D`, `--debug` | `bool`   |              | Enable debug logging                               |
-| `--filename`    | `string` | `Dockerfile` | Name of the Dockerfile to validate                 |
+| `-f`, `--file`  | `string` | `Dockerfile` | Policy filename to validate                        |
 | `--run`         | `string` |              | Run only tests with name containing this substring |
 
 
