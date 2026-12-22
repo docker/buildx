@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -539,10 +540,20 @@ func (d *Driver) Client(ctx context.Context, opts ...client.ClientOpt) (*client.
 	var counter atomic.Int64
 	opts = append([]client.ClientOpt{
 		client.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			if counter.Add(1) == 1 {
+			if counter.Add(1) != 1 {
+				return d.Dial(ctx)
+			}
+			if !waitReady {
 				return conn, nil
 			}
-			return d.Dial(ctx)
+			// A silent dial-stdio can consume all 20s before gRPC retries.
+			// Reserve half the readiness budget for a fresh exec.
+			return &startupConn{
+				Conn: conn,
+				timer: time.AfterFunc(buildkitdReadyTimeout/2, func() {
+					_ = conn.Close()
+				}),
+			}, nil
 		}),
 	}, opts...)
 	c, err := client.New(ctx, "", opts...)
@@ -561,6 +572,24 @@ func (d *Driver) Client(ctx context.Context, opts ...client.ClientOpt) (*client.
 		return nil, errors.Wrap(err, "waiting for BuildKit")
 	}
 	return c, nil
+}
+
+// startupConn stops the timer on the first response so a slow Info
+// RPC or a later idle period can't time out an established connection.
+type startupConn struct {
+	net.Conn
+	timer *time.Timer
+	once  sync.Once
+}
+
+func (c *startupConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.once.Do(func() {
+		if !c.timer.Stop() {
+			n, err = 0, os.ErrDeadlineExceeded
+		}
+	})
+	return n, err
 }
 
 func clientWaitReady(state *container.State, now time.Time) (bool, error) {
@@ -631,17 +660,23 @@ func demuxConn(c net.Conn) net.Conn {
 	}()
 	return &demux{
 		Conn:   c,
-		Reader: pr,
+		reader: pr,
 	}
 }
 
 type demux struct {
 	net.Conn
-	io.Reader
+	reader *io.PipeReader
 }
 
 func (d *demux) Read(dt []byte) (int, error) {
-	return d.Reader.Read(dt)
+	return d.reader.Read(dt)
+}
+
+func (d *demux) Close() error {
+	// StdCopy may be blocked writing output that gRPC won't read.
+	_ = d.reader.Close()
+	return d.Conn.Close()
 }
 
 type logWriter struct {
