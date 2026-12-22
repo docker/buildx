@@ -218,6 +218,48 @@ func TestNonRootlessMemoryVolume(t *testing.T) {
 	require.Equal(t, "2Gi", vol.EmptyDir.SizeLimit.String())
 }
 
+func TestPersistentStorageMounts(t *testing.T) {
+	for _, memory := range []string{"", "2Gi"} {
+		t.Run(fmt.Sprintf("memory=%q", memory), func(t *testing.T) {
+			opt := newBaseOpt()
+			opt.RequestsPersistentStorage = "1Gi"
+			opt.BuildKitRootVolumeMemory = memory
+			opt.ConfigFiles = map[string][]byte{
+				"buildkitd.toml":        []byte("debug = true"),
+				"certs/registry/ca.pem": []byte("certificate"),
+			}
+
+			_, s, _, err := NewDeployment(opt)
+			require.NoError(t, err)
+			require.NotNil(t, s)
+			pod := s.Spec.Template.Spec
+			mounts := pod.Containers[0].VolumeMounts
+			for _, path := range []string{"/etc/buildkit", "/etc/buildkit/certs/registry"} {
+				mount := findVolumeMount(mounts, path)
+				require.NotNil(t, mount, "missing mount at %s", path)
+				vol := findVolume(pod.Volumes, mount.Name)
+				require.NotNil(t, vol)
+				require.NotNil(t, vol.ConfigMap)
+			}
+
+			require.Len(t, mounts, 3)
+			data := findVolumeMount(mounts, rootVolumePath)
+			require.NotNil(t, data)
+			require.Len(t, s.Spec.VolumeClaimTemplates, 1)
+			require.Equal(t, s.Spec.VolumeClaimTemplates[0].Name, data.Name)
+			require.Nil(t, findVolume(pod.Volumes, rootVolumeName))
+		})
+	}
+
+	t.Run("invalid memory", func(t *testing.T) {
+		opt := newBaseOpt()
+		opt.RequestsPersistentStorage = "1Gi"
+		opt.BuildKitRootVolumeMemory = "invalid"
+		_, _, _, err := NewDeployment(opt)
+		require.Error(t, err)
+	})
+}
+
 func TestProbes(t *testing.T) {
 	d, _, _, err := NewDeployment(newBaseOpt())
 	require.NoError(t, err)

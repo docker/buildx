@@ -291,19 +291,23 @@ func NewDeployment(opt *DeploymentOpt) (d *appsv1.Deployment, s *appsv1.Stateful
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		podTemplate.Spec.Volumes = append(podTemplate.Spec.Volumes, corev1.Volume{
-			Name: rootVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				EmptyDir: &corev1.EmptyDirVolumeSource{
-					Medium:    "Memory",
-					SizeLimit: &buildKitRootVolumeMemory,
+		// A persistent volume takes precedence at the same mount path.
+		if !opt.IsPersistentStorage() {
+			podTemplate.Spec.Volumes = append(podTemplate.Spec.Volumes, corev1.Volume{
+				Name: rootVolumeName,
+				VolumeSource: corev1.VolumeSource{
+					EmptyDir: &corev1.EmptyDirVolumeSource{
+						Medium:    corev1.StorageMediumMemory,
+						SizeLimit: &buildKitRootVolumeMemory,
+					},
 				},
-			},
-		})
-		podTemplate.Spec.Containers[0].VolumeMounts = append(podTemplate.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
-			Name:      rootVolumeName,
-			MountPath: rootVolumePath,
-		})
+			})
+			container := &podTemplate.Spec.Containers[0]
+			container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
+				Name:      rootVolumeName,
+				MountPath: rootVolumePath,
+			})
+		}
 	}
 
 	if len(opt.Env) > 0 {
@@ -363,13 +367,11 @@ func setupPersistentStorage(s *appsv1.StatefulSet, opt *DeploymentOpt) error {
 
 	// Rootless already sets up the data mount.
 	if !opt.Rootless {
-		s.Spec.Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{
-			{
-				Name:      persistentVolumeClaimName,
-				ReadOnly:  false,
-				MountPath: "/var/lib/buildkit",
-			},
-		}
+		container := &s.Spec.Template.Spec.Containers[0]
+		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
+			Name:      persistentVolumeClaimName,
+			MountPath: rootVolumePath,
+		})
 	}
 
 	s.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{
