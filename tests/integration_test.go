@@ -11,7 +11,9 @@ import (
 )
 
 func init() {
-	if bkworkers.IsTestDockerd() {
+	if os.Getenv("TEST_KUBERNETES") == "1" {
+		workers.InitKubernetesWorker(buildkitTag())
+	} else if bkworkers.IsTestDockerd() {
 		workers.InitDockerWorker()
 		workers.InitDockerContainerWorker()
 		workers.InitRemoteMultiNodeWorker()
@@ -21,6 +23,21 @@ func init() {
 }
 
 func TestIntegration(t *testing.T) {
+	buildkitImage = "docker.io/moby/buildkit:" + buildkitTag()
+	if os.Getenv("TEST_KUBERNETES") == "1" {
+		// The integration mirror and test registries listen on the test
+		// container's loopback interface, which is unreachable from pods.
+		// Select self-contained tests before provisioning their builders.
+		integration.Run(t, integration.TestFuncs(
+			testInspect,
+			testLs,
+			testDialStdio,
+			testBuildNamedContextOCILayoutDigestOnly,
+			testKubernetesBuildkitdConfig,
+		))
+		return
+	}
+
 	var tests []func(t *testing.T, sb integration.Sandbox)
 	tests = append(tests, commonTests...)
 	tests = append(tests, buildTests...)
@@ -47,7 +64,6 @@ func TestIntegration(t *testing.T) {
 
 func testIntegration(t *testing.T, funcs ...func(t *testing.T, sb integration.Sandbox)) {
 	mirroredImages := integration.OfficialImages("busybox:latest", "alpine:latest")
-	buildkitImage = "docker.io/moby/buildkit:" + buildkitTag()
 	if bkworkers.IsTestDockerd() {
 		if img, ok := os.LookupEnv("TEST_BUILDKIT_IMAGE"); ok {
 			ref, err := reference.ParseNormalizedNamed(img)

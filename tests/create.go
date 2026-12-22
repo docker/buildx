@@ -189,9 +189,11 @@ func testCreateCustomImageWithDefaultPolicy(t *testing.T, sb integration.Sandbox
 	require.NoError(t, err, out)
 	builderName = strings.TrimSpace(out)
 
-	out, err = inspectCmd(sb, withArgs(builderName, "--bootstrap"), withEnv("BUILDX_DEFAULT_POLICY=1"))
-	require.NoError(t, err, out)
-	require.Contains(t, out, "using local image "+customImage)
+	cmd = buildxCmd(sb, withArgs("inspect", builderName, "--bootstrap"), withEnv("BUILDX_DEFAULT_POLICY=1"))
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	require.NoError(t, cmd.Run(), stderr.String())
+	require.Contains(t, stderr.String(), "using local image "+customImage)
 }
 
 func testCreateWithProvenanceGHA(t *testing.T, sb integration.Sandbox) {

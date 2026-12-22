@@ -14,8 +14,14 @@ import (
 func inspectCmd(sb integration.Sandbox, opts ...cmdOpt) (string, error) {
 	opts = append([]cmdOpt{withArgs("inspect")}, opts...)
 	cmd := buildxCmd(sb, opts...)
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	// Driver diagnostics on stderr can interrupt a field on stdout.
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return string(out) + stderr.String(), err
+	}
+	return string(out), nil
 }
 
 var inspectTests = []func(t *testing.T, sb integration.Sandbox){
@@ -52,6 +58,12 @@ func testInspect(t *testing.T, sb integration.Sandbox) {
 	} else {
 		require.Empty(t, hostGatewayIP, "host-gateway-ip worker label should not be set with non-docker driver")
 	}
+}
+
+func testKubernetesBuildkitdConfig(t *testing.T, sb integration.Sandbox) {
+	out, err := inspectCmd(sb)
+	require.NoError(t, err, out)
+	require.Regexp(t, `(?m)^ buildx_test: +`+regexp.QuoteMeta(sb.Address())+`$`, out)
 }
 
 func testInspectBuildkitdFlags(t *testing.T, sb integration.Sandbox) {

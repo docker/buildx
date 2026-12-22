@@ -65,6 +65,12 @@ jobs:
           - ""
           - experimental
         include:
+          - worker: kubernetes
+            buildkit: buildx-stable-1
+            pkg: ./tests
+          - worker: kubernetes+rootless
+            buildkit: buildx-stable-1
+            pkg: ./tests
           - worker: remote+multinode
             pkg: ./tests
           - worker: remote+multinode
@@ -110,6 +116,10 @@ jobs:
           fi
           testFlags="--run=//worker=$(echo "${{ matrix.worker }}" | sed 's/\+/\\+/g')$"
           case "${{ matrix.worker }}" in
+            kubernetes | kubernetes+rootless)
+              echo "TEST_KUBERNETES=1" >> $GITHUB_ENV
+              echo "TESTFLAGS=-v --parallel=2 --timeout=30m $testFlags" >> $GITHUB_ENV
+              ;;
             docker | docker+containerd | docker@* | docker+containerd@* | remote+multinode)
               echo "TESTFLAGS=${{ env.TESTFLAGS_DOCKER }} $testFlags" >> $GITHUB_ENV
               ;;
