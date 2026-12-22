@@ -930,6 +930,9 @@ func printVars(w io.Writer, format string, vars []*hclparser.Variable) error {
 	})
 
 	if format == "json" {
+		if vars == nil {
+			vars = []*hclparser.Variable{}
+		}
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		return enc.Encode(vars)

@@ -17,6 +17,8 @@ import (
 )
 
 func TestBakeListJSON(t *testing.T) {
+	t.Setenv("BUILDX_CONFIG", t.TempDir())
+
 	tests := []struct {
 		name     string
 		listType string
@@ -36,9 +38,15 @@ func TestBakeListJSON(t *testing.T) {
 			want:     `[]`,
 		},
 		{
-			name:     "no variables",
+			name:     "HCL without variables",
 			listType: "variables",
 			bakeFile: `target "_private" {}`,
+			want:     `[]`,
+		},
+		{
+			name:     "Compose without variables",
+			listType: "variables",
+			bakeFile: `services: {app: {build: .}}`,
 			want:     `[]`,
 		},
 		{
