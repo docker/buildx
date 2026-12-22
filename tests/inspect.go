@@ -1,14 +1,21 @@
 package tests
 
 import (
+	"context"
 	"os"
 	"path"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	ctxkube "github.com/docker/buildx/driver/kubernetes/context"
+	"github.com/docker/buildx/driver/kubernetes/kubeclient"
 	"github.com/moby/buildkit/util/testutil/integration"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 func inspectCmd(sb integration.Sandbox, opts ...cmdOpt) (string, error) {
@@ -61,7 +68,38 @@ func testInspect(t *testing.T, sb integration.Sandbox) {
 }
 
 func testKubernetesBuildkitdConfig(t *testing.T, sb integration.Sandbox) {
-	out, err := inspectCmd(sb)
+	requireKubernetesWorkerLabel(t, sb)
+}
+
+func testKubernetesRebootstrap(t *testing.T, sb integration.Sandbox) {
+	cfg := ctxkube.NewKubernetesConfig("")
+	namespace, _, err := cfg.Namespace()
+	require.NoError(t, err)
+	restConfig, err := cfg.ClientConfig()
+	require.NoError(t, err)
+	clients, err := kubeclient.New(restConfig, namespace)
+	require.NoError(t, err)
+
+	// Leave the ConfigMap in place, but wait for the old pods to disappear
+	// so they cannot serve the next inspect.
+	propagation := metav1.DeletePropagationForeground
+	err = clients.Deployments.Delete(sb.Context(), sb.Address(), metav1.DeleteOptions{PropagationPolicy: &propagation})
+	require.NoError(t, err)
+	err = wait.PollUntilContextTimeout(sb.Context(), time.Second, time.Minute, true, func(ctx context.Context) (bool, error) {
+		_, err := clients.Deployments.Get(ctx, sb.Address(), metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
+	})
+	require.NoError(t, err)
+
+	requireKubernetesWorkerLabel(t, sb, withArgs("--bootstrap"))
+}
+
+func requireKubernetesWorkerLabel(t *testing.T, sb integration.Sandbox, opts ...cmdOpt) {
+	t.Helper()
+	out, err := inspectCmd(sb, opts...)
 	require.NoError(t, err, out)
 	require.Regexp(t, `(?m)^ buildx_test: +`+regexp.QuoteMeta(sb.Address())+`$`, out)
 }

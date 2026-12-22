@@ -30,10 +30,18 @@ func TestIntegration(t *testing.T) {
 		// Select self-contained tests before provisioning their builders.
 		integration.Run(t, integration.TestFuncs(
 			testInspect,
+			testKubernetesBuildkitdConfig,
+			testKubernetesRebootstrap,
 			testLs,
 			testDialStdio,
 			testBuildNamedContextOCILayoutDigestOnly,
-			testKubernetesBuildkitdConfig,
+			testBakeLocalMulti,
+			testBakeFileRelativePaths,
+			testBakeDeferOutput,
+			testBakeLocalExportDeleteMode,
+			testBakeMetadataProvenance,
+			testBakeCallCheckFlag,
+			testPruneSummary,
 		))
 		return
 	}
