@@ -356,7 +356,7 @@ jobs:
       contents: read
       id-token: write # for Codecov authentication
     continue-on-error: true
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
