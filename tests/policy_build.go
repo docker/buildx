@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -44,6 +45,18 @@ var policyBuildTests = []func(t *testing.T, sb integration.Sandbox){
 	testBuildPolicyCapsProxyUnsupported,
 }
 
+func newPolicyServer(t *testing.T, routes map[string]*httpserver.Response) *httptest.Server {
+	t.Helper()
+	server := httpserver.NewTestServer(routes)
+	if os.Getenv("TEST_HTTP_HOST") == "" {
+		t.Cleanup(server.Close)
+		return server.Server
+	}
+	// Reuse BuildKit's handler with a listener the pods can reach.
+	server.Close()
+	return newHTTPServer(t, server)
+}
+
 func policyCapsProxyFile(serverURL string) []byte {
 	return fmt.Appendf(nil, `
 package docker
@@ -58,12 +71,14 @@ decision := {"allow": allow, "deny_msg": deny_msg, "caps": caps}
 }
 
 func testBuildPolicyCapsProxy(t *testing.T, sb integration.Sandbox) {
+	if sb.Rootless() {
+		t.Skip("the exec proxy requires privileged network namespaces")
+	}
 	skipNoCompatBuildKit(t, sb, ">= 0.31.0-0", "network proxy requires BuildKit v0.31.0+")
 	resp := &httpserver.Response{Content: []byte("policy-caps-proxy")}
-	server := httpserver.NewTestServer(map[string]*httpserver.Response{
+	server := newPolicyServer(t, map[string]*httpserver.Response{
 		"/file": resp,
 	})
-	defer server.Close()
 
 	dockerfile := []byte(`
 FROM busybox:latest
@@ -708,10 +723,9 @@ decision := {"allow": allow}
 func testBuildPolicyHTTP(t *testing.T, sb integration.Sandbox) {
 	skipNoCompatBuildKit(t, sb, ">= 0.26.0-0", "policy input requires BuildKit v0.26.0+")
 	resp := &httpserver.Response{Content: []byte("policy-http")}
-	server := httpserver.NewTestServer(map[string]*httpserver.Response{
+	server := newPolicyServer(t, map[string]*httpserver.Response{
 		"/file": resp,
 	})
-	defer server.Close()
 
 	parsedURL, err := url.Parse(server.URL)
 	require.NoError(t, err)
@@ -1540,7 +1554,7 @@ func testBuildPolicyRemoteHTTPPolicyFiles(t *testing.T, sb integration.Sandbox) 
 
 	archiveURLPath := "/context.tar"
 	singleURLPath := "/Dockerfile"
-	server := httpserver.NewTestServer(map[string]*httpserver.Response{
+	server := newPolicyServer(t, map[string]*httpserver.Response{
 		archiveURLPath: {
 			Content: makeTar(t, map[string]string{
 				"Dockerfile": `FROM busybox:latest
@@ -1559,7 +1573,6 @@ decision := {"allow": allow}
 			Content: []byte("FROM busybox:latest\nRUN echo http-single-file\n"),
 		},
 	})
-	defer server.Close()
 
 	workDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(workDir, "Dockerfile.rego"), []byte(`
@@ -1609,7 +1622,7 @@ decision := {"allow": allow}
 	})
 
 	t.Run("http-archive-default-from-remote-context", func(t *testing.T) {
-		serverWithDefault := httpserver.NewTestServer(map[string]*httpserver.Response{
+		serverWithDefault := newPolicyServer(t, map[string]*httpserver.Response{
 			archiveURLPath: {
 				Content: makeTar(t, map[string]string{
 					"Dockerfile": `FROM busybox:latest
@@ -1625,7 +1638,6 @@ decision := {"allow": allow}
 				}),
 			},
 		})
-		defer serverWithDefault.Close()
 
 		cmd := buildxCmd(sb, withDir(workDir), withArgs(
 			"build",

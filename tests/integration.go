@@ -2,6 +2,9 @@ package tests
 
 import (
 	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +25,23 @@ import (
 const defaultBuildKitTag = "buildx-stable-1"
 
 var buildkitImage string
+
+// newHTTPServer serves fixtures on loopback unless the builder is running in
+// a separate network namespace, in which case the launcher supplies a host.
+func newHTTPServer(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	server := httptest.NewUnstartedServer(handler)
+	if host := os.Getenv("TEST_HTTP_HOST"); host != "" {
+		require.NoError(t, server.Listener.Close())
+		var lc net.ListenConfig
+		ln, err := lc.Listen(t.Context(), "tcp", net.JoinHostPort(host, "0"))
+		require.NoError(t, err)
+		server.Listener = ln
+	}
+	server.Start()
+	t.Cleanup(server.Close)
+	return server
+}
 
 func tmpdir(t *testing.T, appliers ...fstest.Applier) string {
 	t.Helper()

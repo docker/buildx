@@ -24,28 +24,6 @@ func init() {
 
 func TestIntegration(t *testing.T) {
 	buildkitImage = "docker.io/moby/buildkit:" + buildkitTag()
-	if os.Getenv("TEST_KUBERNETES") == "1" {
-		// The integration mirror and test registries listen on the test
-		// container's loopback interface, which is unreachable from pods.
-		// Select self-contained tests before provisioning their builders.
-		integration.Run(t, integration.TestFuncs(
-			testInspect,
-			testKubernetesBuildkitdConfig,
-			testKubernetesRebootstrap,
-			testLs,
-			testDialStdio,
-			testBuildNamedContextOCILayoutDigestOnly,
-			testBakeLocalMulti,
-			testBakeFileRelativePaths,
-			testBakeDeferOutput,
-			testBakeLocalExportDeleteMode,
-			testBakeMetadataProvenance,
-			testBakeCallCheckFlag,
-			testPruneSummary,
-		))
-		return
-	}
-
 	var tests []func(t *testing.T, sb integration.Sandbox)
 	tests = append(tests, commonTests...)
 	tests = append(tests, buildTests...)
@@ -71,7 +49,15 @@ func TestIntegration(t *testing.T) {
 }
 
 func testIntegration(t *testing.T, funcs ...func(t *testing.T, sb integration.Sandbox)) {
+	tests := integration.TestFuncs(funcs...)
 	mirroredImages := integration.OfficialImages("busybox:latest", "alpine:latest")
+	if os.Getenv("TEST_KUBERNETES") == "1" {
+		tests = append(tests, integration.TestFuncs(testKubernetesBuildkitdConfig, testKubernetesRebootstrap)...)
+		for i, test := range tests {
+			tests[i] = workers.KubernetesTest{Test: test}
+		}
+		mirroredImages["library/busybox:buildx-test"] = mirroredImages["library/busybox:latest"]
+	}
 	if bkworkers.IsTestDockerd() {
 		if img, ok := os.LookupEnv("TEST_BUILDKIT_IMAGE"); ok {
 			ref, err := reference.ParseNormalizedNamed(img)
@@ -82,8 +68,5 @@ func testIntegration(t *testing.T, funcs ...func(t *testing.T, sb integration.Sa
 	}
 	mirroredImages["moby/buildkit:buildx-stable-1"] = buildkitImage
 	mirroredImages["docker/dockerfile-upstream:1.18.0"] = "docker.io/docker/dockerfile-upstream:1.18.0"
-	mirrors := integration.WithMirroredImages(mirroredImages)
-
-	tests := integration.TestFuncs(funcs...)
-	integration.Run(t, tests, mirrors)
+	integration.Run(t, tests, integration.WithMirroredImages(mirroredImages))
 }

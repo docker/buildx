@@ -54,6 +54,8 @@ trap 'cleanup $?' EXIT
 
 testOpts=(--privileged)
 if [ "$TEST_KUBERNETES" = "1" ]; then
+  # By default both workers run, each provisioning a builder per test.
+  gotestArgs+=" --parallel=4 --timeout=60m"
   # Share the node's API endpoint with the test client. BuildKit pods
   # keep their own network namespaces.
   k3s=$(docker run -d --privileged -v /kube rancher/k3s:v1.32.2-k3s1 server \
@@ -69,7 +71,15 @@ if [ "$TEST_KUBERNETES" = "1" ]; then
     sleep 1
   done
   k3sKubectl wait --for=condition=Ready node/buildx-test --timeout=120s
-  testOpts=(--network="container:$k3s" --volumes-from="$k3s:ro" -e KUBECONFIG=/kube/config -e TEST_KUBERNETES=1)
+  nodeIP=$(k3sKubectl get node buildx-test -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')
+  # Both the test client and the pods access the registries by node IP.
+  docker run --rm --volumes-from "$k3s" "$TEST_IMAGE_ID" \
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
+    -days 1 -subj /CN=buildx-test -addext "subjectAltName=IP:$nodeIP" \
+    -keyout /kube/registry.key -out /kube/registry.crt
+  testOpts=(--network="container:$k3s" --volumes-from="$k3s:ro"
+    -e KUBECONFIG=/kube/config -e TEST_KUBERNETES=1 -e TEST_HTTP_HOST="$nodeIP"
+    -e SSL_CERT_DIR=/etc/ssl/certs:/kube)
 fi
 
 if [ "$TEST_COVERAGE" = "1" ]; then

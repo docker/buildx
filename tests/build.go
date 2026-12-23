@@ -24,6 +24,7 @@ import (
 	"github.com/docker/buildx/util/confutil"
 	"github.com/docker/buildx/util/gitutil"
 	"github.com/docker/buildx/util/gitutil/gittestutil"
+	"github.com/docker/cli/cli/config"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/client/ociindex"
 	"github.com/moby/buildkit/frontend/subrequests/lint"
@@ -892,33 +893,26 @@ RUN busybox | head -1 | grep v1.36.1
 
 func testBuildDetailsLink(t *testing.T, sb integration.Sandbox) {
 	skipNoCompatBuildKit(t, sb, ">= 0.11.0-0", "build details link")
-	buildDetailsPattern := regexp.MustCompile(`(?m)^View build details: docker-desktop://dashboard/build/[^/]+/[^/]+/[^/]+\n$`)
+	buildDetailsPattern := regexp.MustCompile(`(?m)^View build details: docker-desktop://dashboard/build/[^/\s]+/[^/\s]+/[^/\s]+$`)
+
+	// Parallel workers need separate Desktop markers but the same Docker contexts.
+	home := tmpdir(t, fstest.CreateDir(".docker/desktop-build", 0o755))
+	env := withEnv(integration.UnixOrWindows("HOME=", "USERPROFILE=")+home, "DOCKER_CONFIG="+config.Dir())
 
 	// build simple dockerfile
 	dockerfile := []byte(`FROM busybox:latest
 RUN echo foo > /bar`)
 	dir := tmpdir(t, fstest.CreateFile("Dockerfile", dockerfile, 0o600))
-	cmd := buildxCmd(sb, withArgs("build", "--output=type=cacheonly", dir))
+	cmd := buildxCmd(sb, env, withArgs("build", "--output=type=cacheonly", dir))
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
 	require.False(t, buildDetailsPattern.MatchString(string(out)), "build details link not expected in output, got %q", out)
 
 	// create desktop-build .lastaccess file
-	home, err := os.UserHomeDir() // TODO: sandbox should create a temp home dir and expose it through its interface
-	require.NoError(t, err)
-	dbDir := path.Join(home, ".docker", "desktop-build")
-	require.NoError(t, os.MkdirAll(dbDir, 0o755))
-	dblaFile, err := os.Create(path.Join(dbDir, ".lastaccess"))
-	require.NoError(t, err)
-	defer func() {
-		dblaFile.Close()
-		if err := os.Remove(dblaFile.Name()); err != nil {
-			t.Fatal(err)
-		}
-	}()
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".docker", "desktop-build", ".lastaccess"), nil, 0o600))
 
 	// build again
-	cmd = buildxCmd(sb, withArgs("build", "--output=type=cacheonly", dir))
+	cmd = buildxCmd(sb, env, withArgs("build", "--output=type=cacheonly", dir))
 	out, err = cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
 	require.True(t, buildDetailsPattern.MatchString(string(out)), "expected build details link in output, got %q", out)
@@ -927,7 +921,7 @@ RUN echo foo > /bar`)
 	dockerfile = []byte(`FROM busybox:latest
 RUN exit 1`)
 	dir = tmpdir(t, fstest.CreateFile("Dockerfile", dockerfile, 0o600))
-	cmd = buildxCmd(sb, withArgs("build", "--output=type=cacheonly", dir))
+	cmd = buildxCmd(sb, env, withArgs("build", "--output=type=cacheonly", dir))
 	out, err = cmd.CombinedOutput()
 	require.Error(t, err, string(out))
 	require.True(t, buildDetailsPattern.MatchString(string(out)), "expected build details link in output, got %q", out)

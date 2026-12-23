@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"testing"
 
 	"github.com/docker/buildx/util/gitutil"
@@ -67,7 +68,11 @@ func GitServeHTTP(c *gitutil.GitCLI, t testing.TB, opts ...GitServeOpt) (url str
 
 		mux.Handle(prefix, handler(http.StripPrefix(prefix, http.FileServer(http.Dir(dir)))))
 		lc := net.ListenConfig{}
-		l, err := lc.Listen(ctx, "tcp", "localhost:0")
+		host := os.Getenv("TEST_HTTP_HOST")
+		if host == "" {
+			host = "localhost"
+		}
+		l, err := lc.Listen(ctx, "tcp", net.JoinHostPort(host, "0"))
 		if err != nil {
 			panic(err)
 		}

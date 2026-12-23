@@ -141,7 +141,7 @@ TESTPKGS=./bake make test
 TESTFLAGS="--run=//worker=remote -v" make test-integration
 
 # run the Kubernetes and rootless Kubernetes workers on a disposable K3s node
-TEST_KUBERNETES=1 TESTFLAGS="-v --parallel=2" make test-integration
+TEST_KUBERNETES=1 make test-integration
 
 # run a specific integration test
 TESTFLAGS="--run /TestBuild/worker=remote/ -v" make test-integration
@@ -166,11 +166,11 @@ TESTFLAGS="--run /TestBuild.*/worker=remote/ -v" make test-integration
 
 > **Note**
 >
-> The Kubernetes workers run a subset of tests that do not need the test
-> container's loopback registry. Use `--run=//worker=kubernetes$` to select
-> only the regular worker or `--run=//worker=kubernetes\+rootless$` for
-> rootless.
-> The test launcher starts its own K3s container and ignores the host kubeconfig.
+> The Kubernetes workers run the shared suite on a disposable K3s node.
+> The test launcher ignores the host kubeconfig. BuildKit pods access the
+> image mirror, registries and HTTP fixtures through the node's internal IP.
+> Use `--run=//worker=kubernetes$` to select only the regular worker or
+> `--run=//worker=kubernetes\+rootless$` for rootless.
 
 > **Note**
 >

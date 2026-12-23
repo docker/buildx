@@ -69,6 +69,13 @@ func testInspect(t *testing.T, sb integration.Sandbox) {
 
 func testKubernetesBuildkitdConfig(t *testing.T, sb integration.Sandbox) {
 	requireKubernetesWorkerLabel(t, sb)
+
+	// This tag only exists in the test mirror. A fallback to Docker Hub
+	// must not hide a missing or unreachable mirror.
+	cmd := buildxCmd(sb, withArgs("build", "--pull", "-"))
+	cmd.Stdin = strings.NewReader("FROM busybox:buildx-test\nRUN true\n")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
 }
 
 func testKubernetesRebootstrap(t *testing.T, sb integration.Sandbox) {
