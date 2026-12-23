@@ -53,7 +53,6 @@ type thread struct {
 
 	// Attributes set when a thread is paused.
 	cancel     context.CancelCauseFunc // invoked when the thread is resumed
-	rCtx       *build.ResultHandle
 	stackTrace []int32
 }
 
@@ -92,6 +91,8 @@ func (t *thread) Evaluate(ctx Context, c gateway.Client, headRef gateway.Referen
 			case action = <-t.pause(ctx, k, refs, err, next, event):
 				// do nothing here
 			case <-ctx.Done():
+				// Finish the pause before returning the gateway client.
+				t.Continue()
 				return context.Cause(ctx)
 			}
 		}
@@ -366,11 +367,28 @@ func (t *thread) pause(c Context, k string, refs map[string]gateway.Reference, e
 	}
 	t.paused = make(chan stepType, 1)
 
-	t.prepareResultHandle(c, k, refs, err)
-
 	ctx, cancel := context.WithCancelCause(c)
+	rCtx := t.prepareResultHandle(ctx, k, refs, err)
 	t.collectStackTrace(ctx, pos, refs)
-	t.cancel = cancel
+
+	if rCtx == nil {
+		t.cancel = cancel
+	} else {
+		var line int
+		if pos != nil {
+			line = pos.frame.Line
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			t.sh.Attach(ctx, rCtx, line)
+		})
+		t.cancel = func(cause error) {
+			// Unblock terminal I/O before waiting for container cleanup.
+			cancel(cause)
+			rCtx.Done()
+			wg.Wait()
+		}
+	}
 
 	event.ThreadId = t.id
 	c.C() <- &dap.StoppedEvent{
@@ -380,25 +398,16 @@ func (t *thread) pause(c Context, k string, refs map[string]gateway.Reference, e
 	return t.paused
 }
 
-func (t *thread) prepareResultHandle(c Context, k string, refs map[string]gateway.Reference, err error) {
+func (t *thread) prepareResultHandle(ctx context.Context, k string, refs map[string]gateway.Reference, err error) *build.ResultHandle {
 	var ref gateway.Reference
 	if err == nil {
 		var ok bool
 		if ref, ok = refs[k]; !ok {
-			return
+			return nil
 		}
 	}
 
-	// Create a context for cancellations and make the cancel function
-	// block on the wait group.
-	var wg sync.WaitGroup
-	ctx, cancel := context.WithCancelCause(c)
-	t.cancel = func(cause error) {
-		defer wg.Wait()
-		cancel(cause)
-	}
-
-	t.rCtx = build.NewResultHandle(ctx, t.c, ref, t.meta, err)
+	rCtx := build.NewResultHandle(ctx, t.c, ref, t.meta, err)
 
 	if err != nil {
 		gwcaps := t.c.BuildOpts().Caps
@@ -409,10 +418,8 @@ func (t *thread) prepareResultHandle(c Context, k string, refs map[string]gatewa
 		// mounts.
 		if gwcaps.Supports(gwpb.CapGatewayExecFilesystem) == nil && errors.As(err, &solveErr) {
 			if exec, ok := solveErr.Op.Op.(*pb.Op_Exec); ok {
-				rCtx := t.rCtx
-
 				getContainer := sync.OnceValues(func() (*build.Container, error) {
-					return build.NewContainer(c, rCtx, &build.InvokeConfig{})
+					return build.NewContainer(ctx, rCtx, &build.InvokeConfig{})
 				})
 
 				for i, m := range exec.Exec.Mounts {
@@ -425,11 +432,7 @@ func (t *thread) prepareResultHandle(c Context, k string, refs map[string]gatewa
 		}
 	}
 
-	// Start the attach. Use the context we created and perform it in
-	// a goroutine. We aren't necessarily assuming this will actually work.
-	wg.Go(func() {
-		t.sh.Attach(ctx, t)
-	})
+	return rCtx
 }
 
 func (t *thread) Continue() {
@@ -716,11 +719,6 @@ func (t *thread) solve(ctx context.Context, input *pb.Input) (gateway.Reference,
 }
 
 func (t *thread) releaseState() {
-	if t.rCtx != nil {
-		t.rCtx.Done()
-		t.rCtx = nil
-	}
-
 	for _, f := range t.frames {
 		f.ResetVars()
 	}

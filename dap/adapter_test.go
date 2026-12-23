@@ -6,15 +6,193 @@ import (
 	"io"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/docker/buildx/dap/common"
 	"github.com/docker/buildx/util/daptest"
+	"github.com/docker/buildx/util/ioset"
 	"github.com/google/go-dap"
+	gateway "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/moby/buildkit/solver/pb"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tonistiigi/fsutil/types"
 	"golang.org/x/sync/errgroup"
 )
+
+func TestResumeWithoutTerminal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := newBreakpointTestContext(t)
+		f := &frame{StackFrame: dap.StackFrame{Id: 1, Line: 3}}
+		th := &thread{
+			sharedState: sharedState{sh: newShell()},
+			variables:   newVariableReferences(),
+			frames:      map[int32]*frame{1: f},
+		}
+		refs := map[string]gateway.Reference{"/": nil}
+		paused := th.pause(ctx, "/", refs, nil, &step{frame: f}, dap.StoppedEventBody{})
+
+		// Let the shell block waiting for a terminal. Resuming must stop
+		// the attach goroutine even if the debug session stays open.
+		synctest.Wait()
+		th.Continue()
+		assert.Equal(t, stepContinue, <-paused)
+	})
+}
+
+func newConnectedShell(t *testing.T) *shell {
+	t.Helper()
+	sh := newShell()
+	fwd := ioset.NewForwarder()
+	t.Cleanup(func() { fwd.Close() })
+	sh.fwd = fwd
+	close(sh.connected)
+	return sh
+}
+
+func pauseShellThread(t *testing.T, sh *shell, client gateway.Client) *thread {
+	t.Helper()
+	th := &thread{
+		sharedState: sharedState{sh: sh},
+		variables:   newVariableReferences(),
+		c:           client,
+	}
+	refs := map[string]gateway.Reference{"/": &struct{ gateway.Reference }{}}
+	th.pause(newBreakpointTestContext(t), "/", refs, nil, nil, dap.StoppedEventBody{})
+	synctest.Wait()
+	return th
+}
+
+func TestResumeWithTerminal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		in, out := ioset.Pipe()
+		defer out.Close()
+		sh := newConnectedShell(t)
+		sh.fwd.SetIn(&in)
+
+		// Leave the terminal unread. The forwarder blocks on the first
+		// status line and Attach blocks writing the second.
+		client := &shellTestClient{}
+		th := pauseShellThread(t, sh, client)
+		th.Continue()
+		assert.True(t, client.released)
+		assert.NoError(t, client.releaseErr)
+	})
+}
+
+func TestResumeWithSharedTerminal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sh := newConnectedShell(t)
+		active := &shellTestClient{exit: make(chan struct{})}
+		waiting := &shellTestClient{}
+		first := pauseShellThread(t, sh, active)
+		second := pauseShellThread(t, sh, waiting)
+
+		// A successful shell exit closes the terminal. The waiting thread
+		// must wait for a new connection and leave the old forwarder alone.
+		close(active.exit)
+		synctest.Wait()
+		assert.Nil(t, sh.fwd)
+		second.Continue()
+		first.Continue()
+		assert.True(t, active.released)
+		assert.False(t, waiting.released)
+	})
+}
+
+func TestResumeHandsOffTerminal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sh := newConnectedShell(t)
+		active := &shellTestClient{deliver: make(chan struct{})}
+		canceled := &shellTestClient{}
+		waiting := &shellTestClient{exit: make(chan struct{})}
+		first := pauseShellThread(t, sh, active)
+		second := pauseShellThread(t, sh, canceled)
+		third := pauseShellThread(t, sh, waiting)
+
+		// Skip the middle waiter and hand the same terminal to the third.
+		second.Next()
+		go first.Continue()
+		synctest.Wait()
+		close(active.deliver)
+		synctest.Wait()
+		assert.False(t, canceled.released)
+		assert.True(t, active.released)
+		assert.NotNil(t, sh.fwd)
+
+		close(waiting.exit)
+		synctest.Wait()
+		assert.Nil(t, sh.fwd)
+		third.Continue()
+		assert.True(t, waiting.released)
+	})
+}
+
+func TestResumeDuringContainerCreation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sh := newConnectedShell(t)
+
+		// Hold the successful response until resume has started cleanup.
+		client := &shellTestClient{deliver: make(chan struct{})}
+		th := pauseShellThread(t, sh, client)
+		paused := th.paused
+		go th.Continue()
+		synctest.Wait()
+		select {
+		case <-paused:
+			t.Error("resumed before the container was released")
+		default:
+		}
+		close(client.deliver)
+		<-paused
+		synctest.Wait()
+		require.ErrorIs(t, client.createCause, context.Canceled)
+		assert.True(t, client.released)
+		assert.NoError(t, client.releaseErr)
+	})
+}
+
+type shellTestClient struct {
+	gateway.Client
+	gateway.Container
+	gateway.ContainerProcess
+	exit        chan struct{}
+	deliver     chan struct{}
+	createCause error
+	released    bool
+	releaseErr  error
+}
+
+func (c *shellTestClient) NewContainer(ctx context.Context, _ gateway.NewContainerRequest) (gateway.Container, error) {
+	if c.deliver != nil {
+		<-c.deliver
+		c.createCause = context.Cause(ctx)
+	}
+	return c, nil
+}
+
+func (c *shellTestClient) StatFile(context.Context, gateway.StatContainerRequest) (*types.Stat, error) {
+	return &types.Stat{Mode: 0o755}, nil
+}
+
+func (c *shellTestClient) Start(context.Context, gateway.StartRequest) (gateway.ContainerProcess, error) {
+	if c.exit == nil {
+		return nil, io.EOF
+	}
+	return c, nil
+}
+
+func (c *shellTestClient) Wait() error {
+	<-c.exit
+	return nil
+}
+
+func (c *shellTestClient) Release(ctx context.Context) error {
+	c.released = true
+	c.releaseErr = context.Cause(ctx)
+	return nil
+}
 
 func TestLaunch(t *testing.T) {
 	adapter, conn, client := NewTestAdapter[common.Config](t)

@@ -7,9 +7,9 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	gateway "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/pkg/errors"
@@ -60,70 +60,62 @@ func (s *SuspendOn) UnmarshalText(text []byte) error {
 }
 
 type Container struct {
-	cancelOnce      sync.Once
-	containerCancel func(error)
+	containerCancel context.CancelCauseFunc
 	isUnavailable   atomic.Bool
 	initStarted     atomic.Bool
 	container       gateway.Container
-	releaseCh       chan struct{}
 	resultCtx       *ResultHandle
 }
 
 func NewContainer(ctx context.Context, resultCtx *ResultHandle, cfg *InvokeConfig) (*Container, error) {
-	mainCtx := ctx
+	containerCtx, cancel := context.WithCancelCause(ctx)
+	ctr := &Container{containerCancel: cancel, resultCtx: resultCtx}
 
-	ctrCh := make(chan *Container, 1)
-	errCh := make(chan error, 1)
+	// Register before starting the RPC so Done can cancel creation and
+	// wait for a successful response to be released even if it arrives late.
+	done := make(chan struct{})
+	if !resultCtx.registerCleanup(func() {
+		ctr.Cancel()
+		<-done
+	}) {
+		cancel(context.Canceled)
+		return nil, context.Canceled
+	}
+
+	ready := make(chan struct{})
 	go func() {
-		err := func() error {
-			containerCtx, containerCancel := context.WithCancelCause(ctx)
-			defer containerCancel(errors.WithStack(context.Canceled))
-
-			bkContainer, err := resultCtx.NewContainer(containerCtx, cfg)
-			if err != nil {
-				return err
-			}
-
-			releaseCh := make(chan struct{})
-			container := &Container{
-				containerCancel: containerCancel,
-				container:       bkContainer,
-				releaseCh:       releaseCh,
-				resultCtx:       resultCtx,
-			}
-			doneCh := make(chan struct{})
-			defer close(doneCh)
-			resultCtx.registerCleanup(func() {
-				container.Cancel()
-				<-doneCh
-			})
-			ctrCh <- container
-			<-container.releaseCh
-
-			return bkContainer.Release(ctx)
-		}()
+		defer close(done)
+		bkContainer, err := resultCtx.NewContainer(containerCtx, cfg)
 		if err != nil {
-			errCh <- err
+			cancel(err)
+			return
+		}
+		ctr.container = bkContainer
+		close(ready)
+		<-containerCtx.Done()
+		ctr.markUnavailable()
+
+		// The caller may have canceled ctx while creation was in flight.
+		releaseCtx, cancelRelease := context.WithTimeoutCause(context.WithoutCancel(ctx), 30*time.Second, errors.WithStack(context.DeadlineExceeded))
+		defer cancelRelease()
+		if err := bkContainer.Release(releaseCtx); err != nil {
+			logrus.Debugf("failed to release container: %v", err)
 		}
 	}()
+
 	select {
-	case ctr := <-ctrCh:
-		return ctr, nil
-	case err := <-errCh:
-		return nil, err
-	case <-mainCtx.Done():
-		return nil, mainCtx.Err()
+	case <-ready:
+	case <-containerCtx.Done():
 	}
+	if err := context.Cause(containerCtx); err != nil {
+		return nil, err
+	}
+	return ctr, nil
 }
 
 func (c *Container) Cancel() {
 	c.markUnavailable()
-	c.cancelOnce.Do(func() {
-		if c.containerCancel != nil {
-			c.containerCancel(errors.WithStack(context.Canceled))
-		}
-		close(c.releaseCh)
-	})
+	c.containerCancel(errors.WithStack(context.Canceled))
 }
 
 func (c *Container) IsUnavailable() bool {

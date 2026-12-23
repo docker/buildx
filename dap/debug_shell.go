@@ -133,17 +133,7 @@ func (s *shell) accept() error {
 // able to reserve the shell for its own use.
 //
 // This method is intended to be called by paused threads.
-func (s *shell) Attach(ctx context.Context, t *thread) {
-	rCtx := t.rCtx
-	if rCtx == nil {
-		return
-	}
-
-	var f dap.StackFrame
-	if len(t.stackTrace) > 0 {
-		f = t.frames[t.stackTrace[0]].StackFrame
-	}
-
+func (s *shell) Attach(ctx context.Context, rCtx *build.ResultHandle, line int) {
 	cfg := &build.InvokeConfig{Tty: true}
 	if len(cfg.Entrypoint) == 0 && len(cfg.Cmd) == 0 {
 		cfg.Entrypoint = []string{"/bin/sh"} // launch shell by default
@@ -152,7 +142,7 @@ func (s *shell) Attach(ctx context.Context, t *thread) {
 	}
 
 	for {
-		if err := s.attach(ctx, f, rCtx, cfg); err != nil {
+		if err := s.attach(ctx, line, rCtx, cfg); err != nil {
 			return
 		}
 	}
@@ -171,7 +161,14 @@ func (s *shell) wait(ctx context.Context) error {
 	}
 }
 
-func (s *shell) attach(ctx context.Context, f dap.StackFrame, rCtx *build.ResultHandle, cfg *build.InvokeConfig) (retErr error) {
+func (s *shell) attach(ctx context.Context, line int, rCtx *build.ResultHandle, cfg *build.InvokeConfig) (retErr error) {
+	// Reserve the session before waiting for a connection. Another thread
+	// can close the forwarder and reset the session when its shell exits.
+	if err := s.sem.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer s.sem.Release(1)
+
 	if err := s.wait(ctx); err != nil {
 		return err
 	}
@@ -179,6 +176,10 @@ func (s *shell) attach(ctx context.Context, f dap.StackFrame, rCtx *build.Result
 	in, out := ioset.Pipe()
 	defer in.Close()
 	defer out.Close()
+
+	// Unblock writes if the terminal stops reading while we resume.
+	stop := context.AfterFunc(ctx, func() { out.Close() })
+	defer stop()
 
 	s.mu.RLock()
 	fwd := s.fwd
@@ -190,11 +191,6 @@ func (s *shell) attach(ctx context.Context, f dap.StackFrame, rCtx *build.Result
 			fwd.SetOut(nil)
 		}
 	}()
-
-	if err := s.sem.Acquire(ctx, 1); err != nil {
-		return err
-	}
-	defer s.sem.Release(1)
 
 	ctr, err := build.NewContainer(ctx, rCtx, cfg)
 	if err != nil {
@@ -212,7 +208,7 @@ func (s *shell) attach(ctx context.Context, f dap.StackFrame, rCtx *build.Result
 
 	writeLineF(in.Stdout, "Running %s in build container from line %d.",
 		strings.Join(append(cfg.Entrypoint, cfg.Cmd...), " "),
-		f.Line,
+		line,
 	)
 
 	writeLine(in.Stdout, "Changes to the container will be reset after the next step is executed.")

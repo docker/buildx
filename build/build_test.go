@@ -5,10 +5,12 @@ import (
 	"context"
 	stderrors "errors"
 	"testing"
+	"testing/synctest"
 
 	"github.com/docker/buildx/builder"
 	"github.com/docker/buildx/driver"
 	"github.com/moby/buildkit/client"
+	gateway "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -16,6 +18,63 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+func TestNewContainerAfterResultDone(t *testing.T) {
+	result := &ResultHandle{}
+	result.Done()
+	_, err := NewContainer(t.Context(), result, &InvokeConfig{})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+type testContainerClient struct {
+	gateway.Client
+	gateway.Container
+	err        error
+	released   bool
+	releaseErr error
+}
+
+func (c *testContainerClient) NewContainer(context.Context, gateway.NewContainerRequest) (gateway.Container, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c, nil
+}
+
+func (c *testContainerClient) Release(ctx context.Context) error {
+	c.released = true
+	c.releaseErr = context.Cause(ctx)
+	return nil
+}
+
+func TestNewContainerError(t *testing.T) {
+	client := &testContainerClient{err: errors.New("creation failed")}
+	ref := &struct{ gateway.Reference }{}
+	result := NewResultHandle(t.Context(), client, ref, nil, nil)
+	defer result.Done()
+
+	_, err := NewContainer(t.Context(), result, &InvokeConfig{})
+	require.ErrorIs(t, err, client.err)
+}
+
+func TestNewContainerParentCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &testContainerClient{}
+		ref := &struct{ gateway.Reference }{}
+		result := NewResultHandle(t.Context(), client, ref, nil, nil)
+		defer result.Done()
+
+		ctx, cancel := context.WithCancelCause(t.Context())
+		ctr, err := NewContainer(ctx, result, &InvokeConfig{})
+		require.NoError(t, err)
+		cancel(context.Canceled)
+		synctest.Wait()
+
+		require.True(t, client.released)
+		require.NoError(t, client.releaseErr)
+		require.True(t, ctr.IsUnavailable())
+	})
+}
 
 func TestHandlerCompleted(t *testing.T) {
 	failure := stderrors.New("failed")
