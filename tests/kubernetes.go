@@ -27,6 +27,7 @@ import (
 var kubernetesTests = []func(t *testing.T, sb integration.Sandbox){
 	testKubernetesBuildkitdConfig,
 	testKubernetesRebootstrap,
+	testKubernetesBootstrapFailure,
 	testKubernetesPersistentStorage,
 	testKubernetesMultiNode,
 	testKubernetesReplicas,
@@ -63,6 +64,36 @@ func testKubernetesRebootstrap(t *testing.T, sb integration.Sandbox) {
 	require.NoError(t, err)
 
 	requireKubernetesWorkerLabel(t, sb, withArgs("--bootstrap"))
+}
+
+func testKubernetesBootstrapFailure(t *testing.T, sb integration.Sandbox) {
+	clients := kubernetesClients(t)
+	name, remove := createKubernetesBuilder(t, sb, "retry",
+		"--driver-opt=nodeselector=kubernetes.io/hostname=missing",
+		"--driver-opt=timeout=2s",
+	)
+	out, err := inspectCmd(sb, withArgs(name, "--bootstrap"))
+	deployment, getErr := clients.Deployments.Get(sb.Context(), name, metav1.GetOptions{})
+	remove()
+	require.Error(t, err, out)
+	require.Contains(t, out, "expected 1 replicas to be ready, got 0")
+	require.NoError(t, getErr)
+	require.Equal(t, "missing", deployment.Spec.Template.Spec.NodeSelector["kubernetes.io/hostname"])
+
+	// Recreating the builder could mask a leaked ConfigMap by updating it.
+	_, err = clients.Deployments.Get(sb.Context(), name, metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err), "expected deployment %s to be removed, got %v", name, err)
+	for _, volume := range deployment.Spec.Template.Spec.Volumes {
+		if volume.ConfigMap != nil {
+			err := clients.Pods.RESTClient().Get().Namespace(deployment.Namespace).
+				Resource("configmaps").Name(volume.ConfigMap.Name).Do(sb.Context()).Error()
+			require.True(t, apierrors.IsNotFound(err), "expected configmap %s to be removed, got %v", volume.ConfigMap.Name, err)
+		}
+	}
+
+	name, remove = createKubernetesBuilder(t, sb, "retry")
+	defer remove()
+	requireKubernetesWorkerLabel(t, sb, withArgs(name, "--bootstrap"))
 }
 
 func testKubernetesPersistentStorage(t *testing.T, sb integration.Sandbox) {
