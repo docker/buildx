@@ -46,18 +46,19 @@ func (f *factory) New(ctx context.Context, cfg driver.InitConfig) (driver.Driver
 	if err != nil {
 		return nil, err
 	}
+	var gpus dockeropts.GpuOpts
+	if err := gpus.Set("all"); err != nil {
+		return nil, err
+	}
+
 	d := &Driver{
 		factory:            f,
 		InitConfig:         cfg,
 		restartPolicy:      rp,
 		writeProvenanceGHA: true,
+		gpus:               gpus.Value(),
 	}
-	var gpus dockeropts.GpuOpts
-	if err := gpus.Set("all"); err == nil {
-		if v := gpus.Value(); len(v) > 0 {
-			d.gpus = v
-		}
-	}
+
 	for k, v := range cfg.DriverOpts {
 		switch {
 		case k == "network":
@@ -116,6 +117,12 @@ func (f *factory) New(ctx context.Context, cfg driver.InitConfig) (driver.Driver
 			d.writeProvenanceGHA, err = strconv.ParseBool(v)
 			if err != nil {
 				return nil, err
+			}
+		case k == "gpus":
+			if v == "none" {
+				d.gpus = nil
+			} else if v != "all" {
+				return nil, errors.Errorf("invalid gpus value %q: expected all or none", v)
 			}
 		case k == "allow-untrusted-image":
 			d.allowUntrustedImage, err = strconv.ParseBool(v)
