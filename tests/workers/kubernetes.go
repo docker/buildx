@@ -161,7 +161,7 @@ func (w kubernetesWorker) New(ctx context.Context, cfg *integration.BackendConfi
 	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
 		return nil, nil, stderrors.Join(err, closeMirror(), os.RemoveAll(dir))
 	}
-	args := append([]string{"create", "--bootstrap"}, KubernetesBuilderArgs(name, config, w.tag, w.rootless)...)
+	args := append([]string{"create", "--bootstrap"}, KubernetesBuilderArgs(name, name, config, w.tag, w.rootless)...)
 	if err := run(ctx, args...); err != nil {
 		return nil, nil, stderrors.Join(err, cleanup())
 	}
@@ -170,7 +170,7 @@ func (w kubernetesWorker) New(ctx context.Context, cfg *integration.BackendConfi
 
 // KubernetesBuilderArgs keeps additional builders on the same image and mirror
 // configuration as the sandbox builder.
-func KubernetesBuilderArgs(name, config, tag string, rootless bool) []string {
+func KubernetesBuilderArgs(name, node, config, tag string, rootless bool) []string {
 	switch {
 	case rootless && tag == "latest":
 		tag = "rootless"
@@ -179,7 +179,7 @@ func KubernetesBuilderArgs(name, config, tag string, rootless bool) []string {
 	}
 	args := []string{
 		"--name=" + name,
-		"--node=" + name,
+		"--node=" + node,
 		"--driver=kubernetes",
 		"--driver-opt=image=moby/buildkit:" + tag,
 		// Also trust the mounted registry certificate on ephemeral push ports.

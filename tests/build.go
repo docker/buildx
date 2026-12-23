@@ -605,7 +605,11 @@ func testBuildMultiNodeMultiTagRegistryExport(t *testing.T, sb integration.Sandb
 	if !isRemoteMultiNodeWorker(sb) {
 		t.Skip("only testing with remote multi-node worker")
 	}
+	buildMultiNodeMultiTagRegistryExport(t, sb, sb.Address())
+}
 
+func buildMultiNodeMultiTagRegistryExport(t *testing.T, sb integration.Sandbox, builder string) {
+	t.Helper()
 	dir := tmpdir(t, fstest.CreateFile("Dockerfile", []byte(`
 FROM scratch
 ARG TARGETPLATFORM
@@ -623,6 +627,7 @@ LABEL org.mobyproject.buildkit.test.platform=$TARGETPLATFORM
 	target3 := registry + "/buildx/multinode-multitag-other:one"
 
 	out, err := buildCmd(sb, withArgs(
+		"--builder="+builder,
 		"--push",
 		"--platform=linux/amd64,linux/arm64",
 		"--provenance=false",

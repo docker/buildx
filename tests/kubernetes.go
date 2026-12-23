@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/continuity/fs/fstest"
 	ctxkube "github.com/docker/buildx/driver/kubernetes/context"
 	"github.com/docker/buildx/driver/kubernetes/kubeclient"
 	"github.com/docker/buildx/driver/kubernetes/podchooser"
@@ -27,6 +28,7 @@ var kubernetesTests = []func(t *testing.T, sb integration.Sandbox){
 	testKubernetesBuildkitdConfig,
 	testKubernetesRebootstrap,
 	testKubernetesPersistentStorage,
+	testKubernetesMultiNode,
 	testKubernetesReplicas,
 	testKubernetesStickyLoadBalance,
 	testKubernetesRandomLoadBalance,
@@ -65,7 +67,7 @@ func testKubernetesRebootstrap(t *testing.T, sb integration.Sandbox) {
 
 func testKubernetesPersistentStorage(t *testing.T, sb integration.Sandbox) {
 	clients := kubernetesClients(t)
-	name, remove := createKubernetesBuilder(t, sb, "pvc", "persistent-volume-claim.requests.storage=1Gi")
+	name, remove := createKubernetesBuilder(t, sb, "pvc", "--driver-opt=persistent-volume-claim.requests.storage=1Gi")
 	core := clients.Pods.RESTClient()
 	var namespace, claim string
 	defer func() {
@@ -112,8 +114,35 @@ func testKubernetesPersistentStorage(t *testing.T, sb integration.Sandbox) {
 	build("test -f /cache/marker")
 }
 
+func testKubernetesMultiNode(t *testing.T, sb integration.Sandbox) {
+	name, remove := createKubernetesBuilder(t, sb, "multi", "--platform=linux/amd64")
+	defer remove()
+	config := filepath.Join(buildxConfig(sb), "buildkitd.toml")
+	args := workers.KubernetesBuilderArgs(name, name+"-arm64", config, buildkitTag(), sb.Rootless())
+	out, err := createCmd(sb, withArgs(args...), withArgs("--append", "--platform=linux/arm64"))
+	require.NoError(t, err, out)
+	requireKubernetesWorkerLabel(t, sb, withArgs(name, "--bootstrap"))
+
+	buildMultiNodeMultiTagRegistryExport(t, sb, name)
+
+	// A single daemon can produce both manifests. Verify both nodes
+	// participated in the push before starting any other builds.
+	refs, err := buildxCmd(sb, withArgs("--builder="+name, "history", "ls", "--format={{.FullRef}}")).Output()
+	require.NoError(t, err)
+	require.Contains(t, string(refs), name+"/"+name+"/")
+	require.Contains(t, string(refs), name+"/"+name+"-arm64/")
+
+	// The combined build shares a ref across nodes. Build each platform
+	// separately to check routing without requiring emulation.
+	dir := tmpdir(t, fstest.CreateFile("Dockerfile", []byte("FROM scratch\n"), 0o600))
+	amd64 := buildProject(t, sb, dir, withArgs("--builder="+name, "--platform=linux/amd64"))
+	require.Equal(t, name, amd64.Node)
+	arm64 := buildProject(t, sb, dir, withArgs("--builder="+name, "--platform=linux/arm64"))
+	require.Equal(t, name+"-arm64", arm64.Node)
+}
+
 func testKubernetesReplicas(t *testing.T, sb integration.Sandbox) {
-	name, remove := createKubernetesBuilder(t, sb, "lb", "replicas=2")
+	name, remove := createKubernetesBuilder(t, sb, "lb", "--driver-opt=replicas=2")
 	defer remove()
 	requireKubernetesReplicas(t, sb, name)
 	ref := buildTestProject(t, sb, withArgs("--builder="+name))
@@ -143,7 +172,7 @@ func testKubernetesReplicas(t *testing.T, sb integration.Sandbox) {
 }
 
 func testKubernetesStickyLoadBalance(t *testing.T, sb integration.Sandbox) {
-	name, remove := createKubernetesBuilder(t, sb, "lb", "replicas=2", "loadbalance=sticky")
+	name, remove := createKubernetesBuilder(t, sb, "lb", "--driver-opt=replicas=2", "--driver-opt=loadbalance=sticky")
 	defer remove()
 	clients, deployment := requireKubernetesReplicas(t, sb, name)
 
@@ -177,7 +206,7 @@ func testKubernetesStickyLoadBalance(t *testing.T, sb integration.Sandbox) {
 }
 
 func testKubernetesRandomLoadBalance(t *testing.T, sb integration.Sandbox) {
-	name, remove := createKubernetesBuilder(t, sb, "lb", "replicas=2", "loadbalance=random")
+	name, remove := createKubernetesBuilder(t, sb, "lb", "--driver-opt=replicas=2", "--driver-opt=loadbalance=random")
 	defer remove()
 	requireKubernetesReplicas(t, sb, name)
 	builder := "--builder=" + name
@@ -197,15 +226,12 @@ func testKubernetesRandomLoadBalance(t *testing.T, sb integration.Sandbox) {
 
 // Defer removal in the test. On failure the sandbox removes BUILDX_CONFIG
 // before testing runs cleanup callbacks.
-func createKubernetesBuilder(t *testing.T, sb integration.Sandbox, suffix string, driverOpts ...string) (string, func()) {
+func createKubernetesBuilder(t *testing.T, sb integration.Sandbox, suffix string, opts ...string) (string, func()) {
 	t.Helper()
 	name := sb.Address() + "-" + suffix
 	config := filepath.Join(buildxConfig(sb), "buildkitd.toml")
-	args := workers.KubernetesBuilderArgs(name, config, buildkitTag(), sb.Rootless())
-	for _, opt := range driverOpts {
-		args = append(args, "--driver-opt="+opt)
-	}
-	out, err := createCmd(sb, withArgs(args...))
+	args := workers.KubernetesBuilderArgs(name, name, config, buildkitTag(), sb.Rootless())
+	out, err := createCmd(sb, withArgs(args...), withArgs(opts...))
 	require.NoError(t, err, out)
 	return name, func() {
 		t.Helper()

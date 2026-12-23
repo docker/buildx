@@ -292,7 +292,12 @@ func (b buildRef) String() string {
 }
 
 func buildTestProject(t *testing.T, sb integration.Sandbox, opts ...cmdOpt) buildRef {
-	dir := createTestProject(t)
+	t.Helper()
+	return buildProject(t, sb, createTestProject(t), opts...)
+}
+
+func buildProject(t *testing.T, sb integration.Sandbox, dir string, opts ...cmdOpt) buildRef {
+	t.Helper()
 	opts = append(opts, withArgs("--metadata-file", filepath.Join(dir, "md.json"), dir))
 	out, err := buildCmd(sb, opts...)
 	require.NoError(t, err, out)
