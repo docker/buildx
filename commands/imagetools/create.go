@@ -219,11 +219,11 @@ func runCreate(ctx context.Context, dockerCli command.Cli, in createOptions, arg
 		tagsByRepo[repo] = append(tagsByRepo[repo], t)
 	}
 
+	ctx = withMediaTypeKeyPrefix(ctx)
 	for repo, repoTags := range tagsByRepo {
 		eg.Go(func() error {
 			seed := repoTags[0]
 			return progress.Wrap(fmt.Sprintf("pushing %s", repo), pw.Write, func(sub progress.SubLogger) error {
-				ctx = withMediaTypeKeyPrefix(ctx)
 				// Create a single shared ingester for all concurrent
 				// copies to this repo. The pushingIngester's per-digest
 				// locking prevents concurrent pushes of the same blob
