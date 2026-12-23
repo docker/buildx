@@ -11,7 +11,9 @@ import (
 )
 
 func init() {
-	if bkworkers.IsTestDockerd() {
+	if os.Getenv("TEST_KUBERNETES") == "1" {
+		workers.InitKubernetesWorker(buildkitTag())
+	} else if bkworkers.IsTestDockerd() {
 		workers.InitDockerWorker()
 		workers.InitDockerContainerWorker()
 		workers.InitRemoteMultiNodeWorker()
@@ -21,6 +23,7 @@ func init() {
 }
 
 func TestIntegration(t *testing.T) {
+	buildkitImage = "docker.io/moby/buildkit:" + buildkitTag()
 	var tests []func(t *testing.T, sb integration.Sandbox)
 	tests = append(tests, commonTests...)
 	tests = append(tests, buildTests...)
@@ -46,8 +49,15 @@ func TestIntegration(t *testing.T) {
 }
 
 func testIntegration(t *testing.T, funcs ...func(t *testing.T, sb integration.Sandbox)) {
+	tests := integration.TestFuncs(funcs...)
 	mirroredImages := integration.OfficialImages("busybox:latest", "alpine:latest")
-	buildkitImage = "docker.io/moby/buildkit:" + buildkitTag()
+	if os.Getenv("TEST_KUBERNETES") == "1" {
+		tests = append(tests, integration.TestFuncs(kubernetesTests...)...)
+		for i, test := range tests {
+			tests[i] = workers.KubernetesTest{Test: test}
+		}
+		mirroredImages["library/busybox:buildx-test"] = mirroredImages["library/busybox:latest"]
+	}
 	if bkworkers.IsTestDockerd() {
 		if img, ok := os.LookupEnv("TEST_BUILDKIT_IMAGE"); ok {
 			ref, err := reference.ParseNormalizedNamed(img)
@@ -58,8 +68,5 @@ func testIntegration(t *testing.T, funcs ...func(t *testing.T, sb integration.Sa
 	}
 	mirroredImages["moby/buildkit:buildx-stable-1"] = buildkitImage
 	mirroredImages["docker/dockerfile-upstream:1.18.0"] = "docker.io/docker/dockerfile-upstream:1.18.0"
-	mirrors := integration.WithMirroredImages(mirroredImages)
-
-	tests := integration.TestFuncs(funcs...)
-	integration.Run(t, tests, mirrors)
+	integration.Run(t, tests, integration.WithMirroredImages(mirroredImages))
 }

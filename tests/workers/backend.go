@@ -11,6 +11,7 @@ import (
 type backend struct {
 	builder             string
 	context             string
+	rootless            bool
 	unsupportedFeatures []string
 }
 
@@ -37,7 +38,7 @@ func (s *backend) Snapshotter() string {
 }
 
 func (s *backend) Rootless() bool {
-	return false
+	return s.rootless
 }
 
 func (s *backend) NetNSDetached() bool {

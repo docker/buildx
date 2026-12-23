@@ -14,8 +14,14 @@ import (
 func inspectCmd(sb integration.Sandbox, opts ...cmdOpt) (string, error) {
 	opts = append([]cmdOpt{withArgs("inspect")}, opts...)
 	cmd := buildxCmd(sb, opts...)
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	// Driver diagnostics on stderr can interrupt a field on stdout.
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return string(out) + stderr.String(), err
+	}
+	return string(out), nil
 }
 
 var inspectTests = []func(t *testing.T, sb integration.Sandbox){

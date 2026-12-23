@@ -13,6 +13,7 @@ set -eu
 : "${TEST_REPORT_SUFFIX=}"
 : "${TEST_KEEP_CACHE=}"
 : "${TEST_DOCKERD=}"
+: "${TEST_KUBERNETES=}"
 : "${TEST_BUILDKIT_TAG=}"
 : "${TEST_BUILDKIT_IMAGE=}"
 : "${TEST_BUILDX_EXPERIMENTAL=}"
@@ -31,8 +32,63 @@ cacheVolume="buildx-test-cache"
 if ! docker container inspect "$cacheVolume" >/dev/null 2>/dev/null; then
   docker create -v /root/.cache -v /root/.cache/registry -v /root/.cache/undock -v /go/pkg/mod --name "$cacheVolume" alpine
 fi
-if [ "$TEST_KEEP_CACHE" != "1" ]; then
-  trap 'docker rm -v $cacheVolume' EXIT
+
+k3s=""
+dockerd=""
+k3sKubectl() {
+  docker exec "$k3s" kubectl --kubeconfig=/kube/config "$@"
+}
+
+cleanup() {
+  if [ -n "$dockerd" ]; then
+    docker rm -fv "$dockerd"
+  fi
+  if [ -n "$k3s" ]; then
+    if [ "$1" != "0" ]; then
+      k3sKubectl get events -A --request-timeout=10s --sort-by=.lastTimestamp || true
+      docker logs --tail=100 "$k3s" || true
+    fi
+    docker rm -fv "$k3s"
+  fi
+  if [ "$TEST_KEEP_CACHE" != "1" ]; then
+    docker rm -v "$cacheVolume"
+  fi
+}
+trap 'cleanup $?' EXIT
+
+testOpts=(--privileged)
+if [ "$TEST_KUBERNETES" = "1" ]; then
+  # By default both workers run, each provisioning a builder per test.
+  gotestArgs+=" --parallel=4 --timeout=60m"
+  # Share the node's API endpoint with the test client. BuildKit pods
+  # keep their own network namespaces.
+  k3s=$(docker run -d --privileged -v /kube rancher/k3s:v1.32.2-k3s1 server \
+    --node-name=buildx-test --write-kubeconfig=/kube/config \
+    --disable=traefik --disable=metrics-server --disable=servicelb \
+    --snapshotter=native)
+  deadline=$((SECONDS + 120))
+  until k3sKubectl get node buildx-test --request-timeout=5s >/dev/null 2>&1; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "Timed out waiting for the K3s node" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  k3sKubectl wait --for=condition=Ready node/buildx-test --timeout=120s
+  nodeIP=$(k3sKubectl get node buildx-test -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')
+  # Both the test client and the pods access the registries by node IP.
+  docker run --rm --volumes-from "$k3s" "$TEST_IMAGE_ID" \
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
+    -days 1 -subj /CN=buildx-test -addext "subjectAltName=IP:$nodeIP" \
+    -keyout /kube/registry.key -out /kube/registry.crt
+  # Give the load test a disposable image store without exposing the host
+  # Docker socket or changing the Docker endpoint for the rest of the suite.
+  dockerd=$(docker run -d --privileged --network=none -v /dockerd "$TEST_IMAGE_ID" \
+    dockerd --host=unix:///dockerd/docker.sock --bridge=none --iptables=false --ip6tables=false)
+  testOpts=(--network="container:$k3s" --volumes-from="$k3s:ro" --volumes-from="$dockerd:ro"
+    -e TEST_KUBERNETES_QEMU
+    -e KUBECONFIG=/kube/config -e TEST_KUBERNETES=1 -e TEST_HTTP_HOST="$nodeIP"
+    -e SSL_CERT_DIR=/etc/ssl/certs:/kube)
 fi
 
 if [ "$TEST_COVERAGE" = "1" ]; then
@@ -47,7 +103,7 @@ if [ "$GITHUB_ACTIONS" = "true" ]; then
   fi
 fi
 
-cid=$(docker create --rm --privileged $dockerConfigMount \
+cid=$(docker create --rm "${testOpts[@]}" $dockerConfigMount \
   -v /tmp $testReportsVol \
   --volumes-from=$cacheVolume \
   -e GITHUB_REF \
@@ -63,3 +119,12 @@ cid=$(docker create --rm --privileged $dockerConfigMount \
   $TEST_IMAGE_ID gotestsumandcover $gotestsumArgs --packages="${TESTPKGS:-./...}" -- $gotestArgs ${TESTFLAGS:--v})
 
 docker start -a -i $cid
+
+if [ -n "$k3s" ]; then
+  # The integration harness ignores worker cleanup errors.
+  resources=$(k3sKubectl get deployments,statefulsets,configmaps --request-timeout=10s -o name)
+  if grep -F '/integration-kubernetes-' <<< "$resources"; then
+    echo "Kubernetes builder resources were left behind" >&2
+    exit 1
+  fi
+fi

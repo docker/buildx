@@ -140,6 +140,9 @@ TESTPKGS=./bake make test
 # run all integration tests with a specific worker
 TESTFLAGS="--run=//worker=remote -v" make test-integration
 
+# run the Kubernetes and rootless Kubernetes workers on a disposable K3s node
+TEST_KUBERNETES=1 make test-integration
+
 # run a specific integration test
 TESTFLAGS="--run /TestBuild/worker=remote/ -v" make test-integration
 
@@ -160,6 +163,16 @@ TESTFLAGS="--run /TestBuild.*/worker=remote/ -v" make test-integration
 >
 > The docker tests cannot be run in parallel, so require passing `--parallel=1`
 > in `TESTFLAGS`.
+
+> **Note**
+>
+> The Kubernetes workers run the shared suite on a disposable K3s node.
+> The test launcher ignores the host kubeconfig. BuildKit pods access the
+> image mirror, registries and HTTP fixtures through the node's internal IP.
+> Use `--run=//worker=kubernetes$` to select only the regular worker or
+> `--run=//worker=kubernetes\+rootless$` for rootless.
+> Set `TEST_KUBERNETES_QEMU=1` on a disposable host to also test the
+> driver's QEMU init container. It registers emulators with the host kernel.
 
 > **Note**
 >

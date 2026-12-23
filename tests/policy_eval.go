@@ -399,10 +399,9 @@ RUN echo provenance > /proof
 
 func testPolicyEvalHTTP(t *testing.T, sb integration.Sandbox) {
 	resp := &httpserver.Response{Content: []byte("policy-eval-http")}
-	server := httpserver.NewTestServer(map[string]*httpserver.Response{
+	server := newPolicyServer(t, map[string]*httpserver.Response{
 		"/file": resp,
 	})
-	defer server.Close()
 
 	url := server.URL + "/file"
 	queryURL := url + "?policy=allow"

@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,11 +83,10 @@ func buildReplayContext(t *testing.T, dockerfile string) (string, string) {
 	contextPath := filepath.Join(t.TempDir(), "context.tar")
 	require.NoError(t, os.WriteFile(contextPath, dt, 0o600))
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := newHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/x-tar")
 		_, _ = w.Write(dt)
 	}))
-	t.Cleanup(server.Close)
 	return server.URL + "/context.tar", contextPath
 }
 
@@ -201,14 +199,13 @@ func testReplayRejectsChangedHTTPContext(t *testing.T, sb integration.Sandbox) {
 
 	var mu sync.RWMutex
 	contextBytes := replayContextArchive(t, replayTestDockerfile)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := newHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		mu.RLock()
 		dt := bytes.Clone(contextBytes)
 		mu.RUnlock()
 		w.Header().Set("Content-Type", "application/x-tar")
 		_, _ = w.Write(dt)
 	}))
-	t.Cleanup(server.Close)
 	contextRef := server.URL + "/context.tar"
 
 	out, err := buildCmd(sb, withArgs(

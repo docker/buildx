@@ -1429,6 +1429,11 @@ EOT
 }
 
 func testBakeRemoteLinkedTargetSecrets(t *testing.T, sb integration.Sandbox) {
+	bakeRemoteLinkedTargetSecrets(t, sb)
+}
+
+func bakeRemoteLinkedTargetSecrets(t *testing.T, sb integration.Sandbox, flags ...string) {
+	t.Helper()
 	// Regression test for https://github.com/docker/buildx/issues/4011.
 	remoteBakefile := []byte(`
 target "base" {
@@ -1510,6 +1515,7 @@ EOT
 			"--progress=plain",
 			"--file=cwd://docker-bake.hcl",
 		}
+		args = append(args, flags...)
 		if outputDir != "" {
 			args = append(args, "--set", "default.output=type=local,dest="+outputDir)
 		}

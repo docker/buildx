@@ -65,6 +65,10 @@ jobs:
           - ""
           - experimental
         include:
+          - worker: kubernetes
+            pkg: ./tests
+          - worker: kubernetes+rootless
+            pkg: ./tests
           - worker: remote+multinode
             pkg: ./tests
           - worker: remote+multinode
@@ -110,6 +114,11 @@ jobs:
           fi
           testFlags="--run=//worker=$(echo "${{ matrix.worker }}" | sed 's/\+/\\+/g')$"
           case "${{ matrix.worker }}" in
+            kubernetes | kubernetes+rootless)
+              echo "TEST_KUBERNETES=1" >> $GITHUB_ENV
+              echo "TEST_KUBERNETES_QEMU=1" >> $GITHUB_ENV
+              echo "TESTFLAGS=-v $testFlags" >> $GITHUB_ENV
+              ;;
             docker | docker+containerd | docker@* | docker+containerd@* | remote+multinode)
               echo "TESTFLAGS=${{ env.TESTFLAGS_DOCKER }} $testFlags" >> $GITHUB_ENV
               ;;
@@ -130,6 +139,8 @@ jobs:
           fetch-depth: 0
       -
         name: Set up QEMU
+        # Exercise the Kubernetes driver's own QEMU init container.
+        if: ${{ !startsWith(matrix.worker, 'kubernetes') }}
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       -
         name: Set up Docker Buildx
