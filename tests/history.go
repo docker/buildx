@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +14,9 @@ import (
 	"github.com/docker/buildx/util/gitutil"
 	"github.com/docker/buildx/util/gitutil/gittestutil"
 	bkgitutil "github.com/moby/buildkit/util/gitutil"
+	"github.com/moby/buildkit/util/testutil"
 	"github.com/moby/buildkit/util/testutil/integration"
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,6 +86,34 @@ func testHistoryExportFinalizeMultiNodeAll(t *testing.T, sb integration.Sandbox)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
 	require.FileExists(t, outFile)
+}
+
+func requireMultiNodeHistoryExport(t *testing.T, sb integration.Sandbox, builder, selector string, ids []string) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "records.dockerbuild")
+	out, err := buildxCmd(sb, withArgs("--builder="+builder, "history", "export", "--finalize", selector, "--output", file)).CombinedOutput()
+	require.NoError(t, err, string(out))
+	dt, err := os.ReadFile(file)
+	require.NoError(t, err)
+	files, err := testutil.ReadTarToMap(dt, true)
+	require.NoError(t, err)
+
+	// The OCI layout points to a nested index with one manifest per record.
+	var layout, records ocispecs.Index
+	require.Contains(t, files, "index.json")
+	require.NoError(t, json.Unmarshal(files["index.json"].Data, &layout))
+	require.Len(t, layout.Manifests, 1)
+	require.Equal(t, ocispecs.MediaTypeImageIndex, layout.Manifests[0].MediaType)
+	dgst := layout.Manifests[0].Digest
+	index := path.Join("blobs", dgst.Algorithm().String(), dgst.Encoded())
+	require.Contains(t, files, index)
+	require.NoError(t, json.Unmarshal(files[index].Data, &records))
+	var refs []string
+	for _, record := range records.Manifests {
+		refs = append(refs, record.Annotations["vnd.buildkit.history.reference"])
+	}
+	// Both nodes contribute a record for each selected build.
+	require.ElementsMatch(t, slices.Concat(ids, ids), refs)
 }
 
 func testHistoryInspect(t *testing.T, sb integration.Sandbox) {

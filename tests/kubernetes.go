@@ -15,6 +15,7 @@ import (
 	"github.com/containerd/continuity/fs/fstest"
 	ctxkube "github.com/docker/buildx/driver/kubernetes/context"
 	"github.com/docker/buildx/driver/kubernetes/kubeclient"
+	"github.com/docker/buildx/driver/kubernetes/manifest"
 	"github.com/docker/buildx/driver/kubernetes/podchooser"
 	"github.com/docker/buildx/tests/workers"
 	"github.com/moby/buildkit/util/testutil/integration"
@@ -33,6 +34,7 @@ var kubernetesTests = []func(t *testing.T, sb integration.Sandbox){
 	testKubernetesBootstrapFailure,
 	testKubernetesPersistentStorage,
 	testKubernetesMultiNode,
+	testKubernetesMultiNodeBake,
 	testKubernetesReplicas,
 	testKubernetesStickyLoadBalance,
 	testKubernetesRandomLoadBalance,
@@ -222,6 +224,74 @@ func testKubernetesMultiNode(t *testing.T, sb integration.Sandbox) {
 	require.Equal(t, name, amd64.Node)
 	arm64 := buildProject(t, sb, dir, withArgs("--builder="+name, "--platform=linux/arm64"))
 	require.Equal(t, name+"-arm64", arm64.Node)
+}
+
+func testKubernetesMultiNodeBake(t *testing.T, sb integration.Sandbox) {
+	// Omit --node on both calls. The generated endpoints must be distinct
+	// even though both nodes use the same kubeconfig.
+	name := sb.Address() + "-bake"
+	config := filepath.Join(buildxConfig(sb), "buildkitd.toml")
+	args := workers.KubernetesBuilderArgs(name, "", config, buildkitTag(), sb.Rootless())
+	out, err := createCmd(sb, withArgs(args...), withArgs("--bootstrap", "--platform=linux/amd64"))
+	require.NoError(t, err, out)
+	defer func() {
+		out, err := rmCmd(sb, withArgs(name))
+		require.NoError(t, err, out)
+	}()
+	out, err = createCmd(sb, withArgs(args...), withArgs("--append", "--bootstrap", "--platform=linux/arm64"))
+	require.NoError(t, err, out)
+
+	dir := tmpdir(t,
+		fstest.CreateFile("docker-bake.hcl", []byte(`
+group "default" {
+  targets = ["one", "two"]
+}
+target "one" {}
+target "two" {}
+`), 0o600),
+		fstest.CreateFile("Dockerfile", []byte("FROM scratch\nARG TARGETARCH\nLABEL arch=$TARGETARCH\n"), 0o600),
+	)
+	mdFile := filepath.Join(dir, "metadata.json")
+	out, err = bakeCmd(sb, withDir(dir), withArgs("--builder="+name, "--metadata-file="+mdFile,
+		"--set=*.platform=linux/amd64,linux/arm64", "--set=*.output=type=cacheonly"))
+	require.NoError(t, err, out)
+	dt, err := os.ReadFile(mdFile)
+	require.NoError(t, err)
+	var metadata map[string]struct {
+		Ref string `json:"buildx.build.ref"`
+	}
+	require.NoError(t, json.Unmarshal(dt, &metadata))
+	var ids []string
+	for _, target := range []string{"one", "two"} {
+		parts := strings.Split(metadata[target].Ref, "/")
+		require.Len(t, parts, 3)
+		require.Equal(t, name, parts[0])
+		require.NotEmpty(t, parts[2])
+		ids = append(ids, parts[2])
+	}
+	require.NotEqual(t, ids[0], ids[1])
+
+	// Each target should have a history record on both Deployments.
+	refs, err := buildxCmd(sb, withArgs("--builder="+name, "history", "ls", "--format={{.FullRef}}")).Output()
+	require.NoError(t, err)
+	nodes := map[string][]string{}
+	for ref := range strings.FieldsSeq(string(refs)) {
+		parts := strings.Split(ref, "/")
+		require.Len(t, parts, 3)
+		nodes[parts[1]] = append(nodes[parts[1]], parts[2])
+	}
+	require.Len(t, nodes, 2)
+	clients := kubernetesClients(t)
+	var platforms []string
+	for node, records := range nodes {
+		require.ElementsMatch(t, ids, records)
+		deployment, err := clients.Deployments.Get(sb.Context(), node, metav1.GetOptions{})
+		require.NoError(t, err)
+		platforms = append(platforms, deployment.Annotations[manifest.AnnotationPlatform])
+	}
+	require.ElementsMatch(t, []string{"linux/amd64", "linux/arm64"}, platforms)
+	requireMultiNodeHistoryExport(t, sb, name, ids[0], ids[:1])
+	requireMultiNodeHistoryExport(t, sb, name, "--all", ids)
 }
 
 func testKubernetesReplicas(t *testing.T, sb integration.Sandbox) {

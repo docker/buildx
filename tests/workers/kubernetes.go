@@ -179,12 +179,14 @@ func KubernetesBuilderArgs(name, node, config, tag string, rootless bool) []stri
 	}
 	args := []string{
 		"--name=" + name,
-		"--node=" + node,
 		"--driver=kubernetes",
 		"--driver-opt=image=moby/buildkit:" + tag,
 		// Also trust the mounted registry certificate on ephemeral push ports.
 		"--driver-opt=env.SSL_CERT_DIR=/etc/ssl/certs:/etc/buildkit/certs/docker.io",
 		"--buildkitd-config=" + config,
+	}
+	if node != "" {
+		args = append(args, "--node="+node)
 	}
 	if rootless {
 		args = append(args, "--driver-opt=rootless=true")
