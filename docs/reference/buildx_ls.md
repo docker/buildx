@@ -7,6 +7,10 @@ docker buildx ls [OPTIONS]
 <!---MARKER_GEN_START-->
 List builder instances
 
+### Aliases
+
+`docker buildx ls`, `docker buildx list`
+
 ### Options
 
 | Name                  | Type       | Default | Description                                             |
