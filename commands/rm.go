@@ -114,8 +114,9 @@ func rmCmd(dockerCli command.Cli, rootOpts *rootOptions) *cobra.Command {
 	var options rmOptions
 
 	cmd := &cobra.Command{
-		Use:   "rm [OPTIONS] [NAME...]",
-		Short: "Remove one or more builder instances",
+		Use:     "rm [OPTIONS] [NAME...]",
+		Aliases: []string{"remove"},
+		Short:   "Remove one or more builder instances",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			options.builders = []string{rootOpts.builder}
 			if len(args) > 0 {

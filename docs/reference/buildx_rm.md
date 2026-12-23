@@ -7,6 +7,10 @@ docker buildx rm [OPTIONS] [NAME...]
 <!---MARKER_GEN_START-->
 Remove one or more builder instances
 
+### Aliases
+
+`docker buildx rm`, `docker buildx remove`
+
 ### Options
 
 | Name                                | Type       | Default | Description                                             |
