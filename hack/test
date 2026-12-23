@@ -86,6 +86,7 @@ if [ "$TEST_KUBERNETES" = "1" ]; then
   dockerd=$(docker run -d --privileged --network=none -v /dockerd "$TEST_IMAGE_ID" \
     dockerd --host=unix:///dockerd/docker.sock --bridge=none --iptables=false --ip6tables=false)
   testOpts=(--network="container:$k3s" --volumes-from="$k3s:ro" --volumes-from="$dockerd:ro"
+    -e TEST_KUBERNETES_QEMU
     -e KUBECONFIG=/kube/config -e TEST_KUBERNETES=1 -e TEST_HTTP_HOST="$nodeIP"
     -e SSL_CERT_DIR=/etc/ssl/certs:/kube)
 fi

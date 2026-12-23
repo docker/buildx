@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 var kubernetesTests = []func(t *testing.T, sb integration.Sandbox){
 	testKubernetesBuildkitdConfig,
 	testKubernetesLoad,
+	testKubernetesQEMU,
 	testKubernetesRebootstrap,
 	testKubernetesBootstrapFailure,
 	testKubernetesPersistentStorage,
@@ -49,6 +51,51 @@ func testKubernetesBuildkitdConfig(t *testing.T, sb integration.Sandbox) {
 
 func testKubernetesLoad(t *testing.T, sb integration.Sandbox) {
 	buildAndLoadImage(t, sb, sb.Address(), withEnv("DOCKER_HOST=unix:///dockerd/docker.sock"))
+}
+
+func testKubernetesQEMU(t *testing.T, sb integration.Sandbox) {
+	if os.Getenv("TEST_KUBERNETES_QEMU") != "1" {
+		t.Skip("set TEST_KUBERNETES_QEMU=1 to register emulators on a disposable host")
+	}
+	name, remove := createKubernetesBuilder(t, sb, "qemu", "--driver-opt=qemu.install=true")
+	defer remove()
+	requireKubernetesWorkerLabel(t, sb, withArgs(name, "--bootstrap"))
+	clients := kubernetesClients(t)
+	deployment, err := clients.Deployments.Get(sb.Context(), name, metav1.GetOptions{})
+	require.NoError(t, err)
+	pods, err := podchooser.ListRunningPods(sb.Context(), clients.Pods, deployment, nil)
+	require.NoError(t, err)
+	require.Len(t, pods, 1)
+	pod := pods[0]
+	require.Len(t, pod.Spec.InitContainers, 1)
+	init := pod.Spec.InitContainers[0]
+	require.Equal(t, "qemu", init.Name)
+	require.NotNil(t, init.SecurityContext)
+	require.NotNil(t, init.SecurityContext.Privileged)
+	require.True(t, *init.SecurityContext.Privileged)
+	require.Len(t, pod.Status.InitContainerStatuses, 1)
+	state := pod.Status.InitContainerStatuses[0].State.Terminated
+	require.NotNil(t, state)
+	require.Zero(t, state.ExitCode)
+
+	// The integration mirror's busybox:latest is native-only. Use a
+	// multi-platform tag and run uname inside the target architecture.
+	platform, machine := "linux/arm64", "aarch64"
+	if runtime.GOARCH == "arm64" {
+		platform, machine = "linux/amd64", "x86_64"
+	}
+	dir := tmpdir(t, fstest.CreateFile("Dockerfile", []byte(`
+FROM busybox:1.36 AS probe
+RUN uname -m > /machine
+FROM scratch
+COPY --from=probe /machine /machine
+`), 0o600))
+	dest := t.TempDir()
+	out, err := buildCmd(sb, withArgs("--builder="+name, "--platform="+platform, "--output=type=local,dest="+dest, dir))
+	require.NoError(t, err, out)
+	dt, err := os.ReadFile(filepath.Join(dest, "machine"))
+	require.NoError(t, err)
+	require.Equal(t, machine, strings.TrimSpace(string(dt)))
 }
 
 func testKubernetesRebootstrap(t *testing.T, sb integration.Sandbox) {

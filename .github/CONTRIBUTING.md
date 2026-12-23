@@ -171,6 +171,8 @@ TESTFLAGS="--run /TestBuild.*/worker=remote/ -v" make test-integration
 > image mirror, registries and HTTP fixtures through the node's internal IP.
 > Use `--run=//worker=kubernetes$` to select only the regular worker or
 > `--run=//worker=kubernetes\+rootless$` for rootless.
+> Set `TEST_KUBERNETES_QEMU=1` on a disposable host to also test the
+> driver's QEMU init container. It registers emulators with the host kernel.
 
 > **Note**
 >
