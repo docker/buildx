@@ -44,10 +44,6 @@ test-unit:
 test-integration:
 	TESTPKGS=./tests ./hack/test
 
-.PHONY: test-driver
-test-driver:
-	./hack/test-driver
-
 .PHONY: vendor
 vendor:
 	./hack/update-vendor
