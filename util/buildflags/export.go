@@ -19,12 +19,12 @@ import (
 type Exports []*ExportEntry
 
 func (e Exports) Merge(other Exports) Exports {
+	// When one side is nil, preserve an explicitly empty list on the other.
 	if other == nil {
-		e.Normalize()
-		return e
-	} else if e == nil {
-		other.Normalize()
-		return other
+		return removeDupes(e)
+	}
+	if e == nil {
+		return removeDupes(other)
 	}
 
 	return append(e, other...).Normalize()

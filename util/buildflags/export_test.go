@@ -11,6 +11,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestExportsMerge(t *testing.T) {
+	image := &ExportEntry{Type: "image"}
+	local := &ExportEntry{Type: "local", Destination: "out"}
+	entries := Exports{image, local, image}
+	want := Exports{image, local}
+
+	require.Equal(t, want, entries.Merge(nil))
+	require.Equal(t, want, Exports(nil).Merge(entries))
+
+	assert.Nil(t, Exports(nil).Merge(nil))
+	assert.Equal(t, Exports{}, Exports{}.Merge(nil))
+	assert.Equal(t, Exports{}, Exports(nil).Merge(Exports{}))
+}
+
 func TestParseAnnotations(t *testing.T) {
 	tests := []struct {
 		name    string
