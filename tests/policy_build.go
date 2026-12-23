@@ -58,9 +58,7 @@ decision := {"allow": allow, "deny_msg": deny_msg, "caps": caps}
 }
 
 func testBuildPolicyCapsProxy(t *testing.T, sb integration.Sandbox) {
-	if buildkitTag() != "master" {
-		skipNoCompatBuildKit(t, sb, ">= 0.31.0-0", "network proxy requires BuildKit v0.31.0+")
-	}
+	skipNoCompatBuildKit(t, sb, ">= 0.31.0-0", "network proxy requires BuildKit v0.31.0+")
 	resp := &httpserver.Response{Content: []byte("policy-caps-proxy")}
 	server := httpserver.NewTestServer(map[string]*httpserver.Response{
 		"/file": resp,
@@ -93,7 +91,7 @@ RUN wget -O- ` + server.URL + `/file
 
 func testBuildPolicyCapsProxyUnsupported(t *testing.T, sb integration.Sandbox) {
 	skipNoCompatBuildKit(t, sb, ">= 0.26.0-0", "policy input requires BuildKit v0.26.0+")
-	if buildkitTag() == "master" || matchesBuildKitVersion(t, sb, ">= 0.31.0-0") {
+	if matchesBuildKitVersion(t, sb, ">= 0.31.0-0") {
 		t.Skip("BuildKit daemon supports network proxy")
 	}
 	dockerfile := []byte(`
