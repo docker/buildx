@@ -1,7 +1,10 @@
 package tests
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -14,6 +17,7 @@ import (
 	"github.com/docker/buildx/tests/workers"
 	"github.com/moby/buildkit/util/testutil/integration"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -23,6 +27,9 @@ var kubernetesTests = []func(t *testing.T, sb integration.Sandbox){
 	testKubernetesBuildkitdConfig,
 	testKubernetesRebootstrap,
 	testKubernetesPersistentStorage,
+	testKubernetesReplicas,
+	testKubernetesStickyLoadBalance,
+	testKubernetesRandomLoadBalance,
 }
 
 func testKubernetesBuildkitdConfig(t *testing.T, sb integration.Sandbox) {
@@ -58,18 +65,11 @@ func testKubernetesRebootstrap(t *testing.T, sb integration.Sandbox) {
 
 func testKubernetesPersistentStorage(t *testing.T, sb integration.Sandbox) {
 	clients := kubernetesClients(t)
-	name := sb.Address() + "-pvc"
-	config := filepath.Join(buildxConfig(sb), "buildkitd.toml")
-	args := workers.KubernetesBuilderArgs(name, config, buildkitTag(), sb.Rootless())
-	args = append(args, "--driver-opt=persistent-volume-claim.requests.storage=1Gi")
-	out, err := createCmd(sb, withArgs(args...))
-	require.NoError(t, err, out)
-
+	name, remove := createKubernetesBuilder(t, sb, "pvc", "persistent-volume-claim.requests.storage=1Gi")
 	core := clients.Pods.RESTClient()
 	var namespace, claim string
 	defer func() {
-		out, err := rmCmd(sb, withArgs(name))
-		require.NoError(t, err, out)
+		remove()
 		// StatefulSet removal retains the claim. Delete only this test's data.
 		if claim != "" {
 			err := core.Delete().Namespace(namespace).
@@ -95,15 +95,7 @@ func testKubernetesPersistentStorage(t *testing.T, sb integration.Sandbox) {
 	}
 	require.NotEmpty(t, claim)
 
-	// Pull through the TLS mirror and run distinct commands so a layer cache
-	// hit cannot mask a lost cache mount.
-	build := func(run string) {
-		t.Helper()
-		cmd := buildxCmd(sb, withArgs("build", "--builder="+name, "--pull", "-"))
-		cmd.Stdin = strings.NewReader("FROM busybox:buildx-test\nRUN --mount=type=cache,target=/cache " + run + "\n")
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, string(out))
-	}
+	build := kubernetesCacheBuild(t, sb, name, t.TempDir())
 	build("touch /cache/marker")
 
 	// StatefulSet pods keep their names across replacements.
@@ -118,6 +110,129 @@ func testKubernetesPersistentStorage(t *testing.T, sb integration.Sandbox) {
 	})
 	require.NoError(t, err)
 	build("test -f /cache/marker")
+}
+
+func testKubernetesReplicas(t *testing.T, sb integration.Sandbox) {
+	name, remove := createKubernetesBuilder(t, sb, "lb", "replicas=2")
+	defer remove()
+	requireKubernetesReplicas(t, sb, name)
+	ref := buildTestProject(t, sb, withArgs("--builder="+name))
+	require.Equal(t, name, ref.Builder)
+
+	// A single configured node should expand into two running nodes.
+	out, err := buildxCmd(sb, withArgs("ls", "--format=json")).Output()
+	require.NoError(t, err)
+	for line := range bytes.Lines(out) {
+		var b struct {
+			Name    string
+			Dynamic bool
+			Nodes   []struct{ Status string }
+		}
+		require.NoError(t, json.Unmarshal(line, &b))
+		if b.Name != name {
+			continue
+		}
+		require.True(t, b.Dynamic)
+		require.Len(t, b.Nodes, 2)
+		for _, node := range b.Nodes {
+			require.Equal(t, "running", node.Status)
+		}
+		return
+	}
+	require.Failf(t, "builder not found", "%s missing from buildx ls output:\n%s", name, out)
+}
+
+func testKubernetesStickyLoadBalance(t *testing.T, sb integration.Sandbox) {
+	name, remove := createKubernetesBuilder(t, sb, "lb", "replicas=2", "loadbalance=sticky")
+	defer remove()
+	clients, deployment := requireKubernetesReplicas(t, sb, name)
+
+	// Buildx uses the absolute context path as the sticky key.
+	dir := t.TempDir()
+	chooser := podchooser.StickyPodChooser{Key: dir, PodClient: clients.Pods, Deployment: deployment}
+	pod, err := chooser.ChoosePod(sb.Context())
+	require.NoError(t, err)
+	build := kubernetesCacheBuild(t, sb, name, dir)
+	build("touch /cache/marker")
+	build("test -f /cache/marker")
+
+	err = clients.Pods.RESTClient().Delete().Namespace(pod.Namespace).
+		Resource("pods").Name(pod.Name).Do(sb.Context()).Error()
+	require.NoError(t, err)
+	err = wait.PollUntilContextTimeout(sb.Context(), time.Second, time.Minute, true, func(ctx context.Context) (bool, error) {
+		pods, err := podchooser.ListRunningPods(ctx, clients.Pods, deployment, nil)
+		if err != nil {
+			return false, err
+		}
+		for _, ready := range pods {
+			if ready.UID == pod.UID {
+				return false, nil
+			}
+		}
+		return len(pods) > 0, nil
+	})
+	require.NoError(t, err)
+	// Neither the other replica nor a replacement has the old pod's cache.
+	build("test ! -e /cache/marker")
+}
+
+func testKubernetesRandomLoadBalance(t *testing.T, sb integration.Sandbox) {
+	name, remove := createKubernetesBuilder(t, sb, "lb", "replicas=2", "loadbalance=random")
+	defer remove()
+	requireKubernetesReplicas(t, sb, name)
+	builder := "--builder=" + name
+	dir := bakeExecutionSuccessDir(t)
+	out, err := bakeCmd(sb, withDir(dir), withArgs(builder))
+	require.NoError(t, err, out)
+	for _, target := range []string{"a", "b"} {
+		dt, err := os.ReadFile(filepath.Join(dir, "out", target, "foo"))
+		require.NoError(t, err)
+		require.Equal(t, "bar", string(dt))
+	}
+
+	// Independent targets may use different replicas. Linked targets must
+	// share a BuildKit client so their secret sessions remain available.
+	bakeRemoteLinkedTargetSecrets(t, sb, builder)
+}
+
+// Defer removal in the test. On failure the sandbox removes BUILDX_CONFIG
+// before testing runs cleanup callbacks.
+func createKubernetesBuilder(t *testing.T, sb integration.Sandbox, suffix string, driverOpts ...string) (string, func()) {
+	t.Helper()
+	name := sb.Address() + "-" + suffix
+	config := filepath.Join(buildxConfig(sb), "buildkitd.toml")
+	args := workers.KubernetesBuilderArgs(name, config, buildkitTag(), sb.Rootless())
+	for _, opt := range driverOpts {
+		args = append(args, "--driver-opt="+opt)
+	}
+	out, err := createCmd(sb, withArgs(args...))
+	require.NoError(t, err, out)
+	return name, func() {
+		t.Helper()
+		out, err := rmCmd(sb, withArgs(name))
+		require.NoError(t, err, out)
+	}
+}
+
+func requireKubernetesReplicas(t *testing.T, sb integration.Sandbox, name string) (*kubeclient.Clients, *appsv1.Deployment) {
+	t.Helper()
+	requireKubernetesWorkerLabel(t, sb, withArgs(name, "--bootstrap"))
+	clients := kubernetesClients(t)
+	deployment, err := clients.Deployments.Get(sb.Context(), name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, int32(2), deployment.Status.ReadyReplicas)
+	return clients, deployment
+}
+
+// Run distinct commands so a layer cache hit cannot mask a lost cache mount.
+func kubernetesCacheBuild(t *testing.T, sb integration.Sandbox, name, dir string) func(string) {
+	return func(run string) {
+		t.Helper()
+		cmd := buildxCmd(sb, withArgs("build", "--builder="+name, "--pull", "-f", "-", dir))
+		cmd.Stdin = strings.NewReader("FROM busybox:buildx-test\nRUN --mount=type=cache,target=/cache " + run + "\n")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
 }
 
 func kubernetesClients(t *testing.T) *kubeclient.Clients {
