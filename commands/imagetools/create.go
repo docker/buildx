@@ -12,6 +12,7 @@ import (
 	"github.com/containerd/platforms"
 	"github.com/docker/buildx/builder"
 	"github.com/docker/buildx/util/buildflags"
+	"github.com/docker/buildx/util/cobrautil/completion"
 	"github.com/docker/buildx/util/imagetools"
 	"github.com/docker/buildx/util/progress"
 	"github.com/docker/cli/cli/command"
@@ -394,6 +395,8 @@ func createCmd(dockerCli command.Cli, opts RootOptions) *cobra.Command {
 
 	flags := cmd.Flags()
 	flags.StringArrayVarP(&options.files, "file", "f", []string{}, "Read source descriptor from file")
+	_ = cmd.RegisterFlagCompletionFunc("file", completion.FileNames())
+
 	flags.StringArrayVarP(&options.tags, "tag", "t", []string{}, "Set reference for new image")
 	flags.BoolVar(&options.dryrun, "dry-run", false, "Show final image instead of pushing")
 	flags.BoolVar(&options.actionAppend, "append", false, "Append to existing manifest")
@@ -402,6 +405,7 @@ func createCmd(dockerCli command.Cli, opts RootOptions) *cobra.Command {
 	flags.BoolVar(&options.preferIndex, "prefer-index", true, "When only a single source is specified, prefer outputting an image index or manifest list instead of performing a carbon copy")
 	flags.StringArrayVarP(&options.platforms, "platform", "p", []string{}, "Filter specified platforms of target image")
 	flags.StringVar(&options.metadataFile, "metadata-file", "", "Write create result metadata to a file")
+	_ = cmd.RegisterFlagCompletionFunc("metadata-file", completion.FileNames())
 
 	return cmd
 }

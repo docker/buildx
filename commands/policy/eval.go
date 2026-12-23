@@ -16,6 +16,7 @@ import (
 	"github.com/distribution/reference"
 	"github.com/docker/buildx/builder"
 	"github.com/docker/buildx/policy"
+	"github.com/docker/buildx/util/cobrautil/completion"
 	"github.com/docker/buildx/util/confutil"
 	"github.com/docker/buildx/util/dockerutil/dockerconfig"
 	"github.com/docker/buildx/util/sourcemeta"
@@ -56,11 +57,14 @@ func evalCmd(dockerCli command.Cli, rootOpts RootOptions) *cobra.Command {
 	}
 	flags := cmd.Flags()
 	flags.StringVarP(&opts.filename, "file", "f", "Dockerfile", "Policy filename to evaluate")
+	_ = cmd.RegisterFlagCompletionFunc("file", completion.FileNames())
+
 	flags.BoolVar(&opts.printOutput, "print", false, "Print policy output")
 	flags.StringSliceVar(&opts.fields, "fields", nil, "Fields to evaluate")
 	flags.StringVar(&opts.platform, "platform", "", "Target platform for policy evaluation")
 	// Deprecated: use --file instead
 	flags.StringVar(&opts.filename, "filename", "Dockerfile", "Policy filename to evaluate")
+	_ = cmd.RegisterFlagCompletionFunc("filename", completion.FileNames())
 	flags.MarkHidden("filename")
 	return cmd
 }
