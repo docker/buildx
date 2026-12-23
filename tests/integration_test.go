@@ -52,7 +52,7 @@ func testIntegration(t *testing.T, funcs ...func(t *testing.T, sb integration.Sa
 	tests := integration.TestFuncs(funcs...)
 	mirroredImages := integration.OfficialImages("busybox:latest", "alpine:latest")
 	if os.Getenv("TEST_KUBERNETES") == "1" {
-		tests = append(tests, integration.TestFuncs(testKubernetesBuildkitdConfig, testKubernetesRebootstrap)...)
+		tests = append(tests, integration.TestFuncs(kubernetesTests...)...)
 		for i, test := range tests {
 			tests[i] = workers.KubernetesTest{Test: test}
 		}

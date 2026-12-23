@@ -21,16 +21,12 @@ import (
 )
 
 func InitKubernetesWorker(tag string) {
-	rootlessTag := tag + "-rootless"
-	if tag == "latest" {
-		rootlessTag = "rootless"
-	}
-	integration.Register(kubernetesWorker{image: "moby/buildkit:" + tag})
-	integration.Register(kubernetesWorker{image: "moby/buildkit:" + rootlessTag, rootless: true})
+	integration.Register(kubernetesWorker{tag: tag})
+	integration.Register(kubernetesWorker{tag: tag, rootless: true})
 }
 
 type kubernetesWorker struct {
-	image    string
+	tag      string
 	rootless bool
 }
 
@@ -165,23 +161,35 @@ func (w kubernetesWorker) New(ctx context.Context, cfg *integration.BackendConfi
 	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
 		return nil, nil, stderrors.Join(err, closeMirror(), os.RemoveAll(dir))
 	}
-	args := []string{
-		"create", "--bootstrap",
-		"--name=" + name,
-		"--node=" + name,
-		"--driver=kubernetes",
-		"--driver-opt=image=" + w.image,
-		// Also trust the mounted registry certificate on ephemeral push ports.
-		"--driver-opt=env.SSL_CERT_DIR=/etc/ssl/certs:/etc/buildkit/certs/docker.io",
-		"--buildkitd-config=" + config,
-	}
-	if w.rootless {
-		args = append(args, "--driver-opt=rootless=true")
-	}
+	args := append([]string{"create", "--bootstrap"}, KubernetesBuilderArgs(name, config, w.tag, w.rootless)...)
 	if err := run(ctx, args...); err != nil {
 		return nil, nil, stderrors.Join(err, cleanup())
 	}
 	return &backend{builder: name, rootless: w.rootless}, cleanup, nil
+}
+
+// KubernetesBuilderArgs keeps additional builders on the same image and mirror
+// configuration as the sandbox builder.
+func KubernetesBuilderArgs(name, config, tag string, rootless bool) []string {
+	switch {
+	case rootless && tag == "latest":
+		tag = "rootless"
+	case rootless:
+		tag += "-rootless"
+	}
+	args := []string{
+		"--name=" + name,
+		"--node=" + name,
+		"--driver=kubernetes",
+		"--driver-opt=image=moby/buildkit:" + tag,
+		// Also trust the mounted registry certificate on ephemeral push ports.
+		"--driver-opt=env.SSL_CERT_DIR=/etc/ssl/certs:/etc/buildkit/certs/docker.io",
+		"--buildkitd-config=" + config,
+	}
+	if rootless {
+		args = append(args, "--driver-opt=rootless=true")
+	}
+	return args
 }
 
 func (w kubernetesWorker) Close() error {

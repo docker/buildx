@@ -61,7 +61,7 @@ if [ "$TEST_KUBERNETES" = "1" ]; then
   k3s=$(docker run -d --privileged -v /kube rancher/k3s:v1.32.2-k3s1 server \
     --node-name=buildx-test --write-kubeconfig=/kube/config \
     --disable=traefik --disable=metrics-server --disable=servicelb \
-    --disable=local-storage --snapshotter=native)
+    --snapshotter=native)
   deadline=$((SECONDS + 120))
   until k3sKubectl get node buildx-test --request-timeout=5s >/dev/null 2>&1; do
     if [ "$SECONDS" -ge "$deadline" ]; then
@@ -113,7 +113,7 @@ docker start -a -i $cid
 
 if [ -n "$k3s" ]; then
   # The integration harness ignores worker cleanup errors.
-  resources=$(k3sKubectl get deployments,configmaps --request-timeout=10s -o name)
+  resources=$(k3sKubectl get deployments,statefulsets,configmaps --request-timeout=10s -o name)
   if grep -F '/integration-kubernetes-' <<< "$resources"; then
     echo "Kubernetes builder resources were left behind" >&2
     exit 1
