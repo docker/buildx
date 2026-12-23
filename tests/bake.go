@@ -29,6 +29,7 @@ import (
 	bkgitutil "github.com/moby/buildkit/util/gitutil"
 	"github.com/moby/buildkit/util/testutil"
 	"github.com/moby/buildkit/util/testutil/integration"
+	"github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
@@ -49,6 +50,7 @@ var bakeTests = []func(t *testing.T, sb integration.Sandbox){
 	testBakePrintRemoteContextSubdir,
 	testBakeLocal,
 	testBakeLocalMulti,
+	testBakeGlobalDockerignoreSharedContext,
 	testBakeDeferOutput,
 	testBakeFailFast,
 	testBakeDeferError,
@@ -733,6 +735,66 @@ services:
 	require.NoError(t, err, out)
 
 	require.FileExists(t, filepath.Join(dirDest2, "foo"))
+}
+
+func testBakeGlobalDockerignoreSharedContext(t *testing.T, sb integration.Sandbox) {
+	dir := tmpdir(t,
+		fstest.CreateFile("docker-bake.hcl", []byte(`
+group "default" {
+  targets = ["a", "b"]
+}
+target "a" {
+  dockerfile = "Dockerfile.a"
+}
+target "b" {
+  dockerfile = "Dockerfile.b"
+}
+`), 0o600),
+		fstest.CreateFile("Dockerfile.a", []byte("FROM scratch\nCOPY . /a/\n"), 0o600),
+		fstest.CreateFile("Dockerfile.b", []byte("FROM scratch\nCOPY . /b/\n"), 0o600),
+		fstest.CreateFile(".dockerignore", []byte("*\n!src\n"), 0o600),
+		fstest.CreateDir("src", 0o700),
+		fstest.CreateFile("src/keep.txt", []byte(identity.NewID()), 0o600),
+		fstest.CreateFile("src/.DS_Store", []byte("ignored"), 0o600),
+		fstest.CreateDir("src/.idea", 0o700),
+		fstest.CreateFile("src/.idea/ws.xml", []byte("ignored"), 0o600),
+	)
+	configDir := buildxConfig(sb)
+	require.NotEmpty(t, configDir)
+	require.NoError(t, os.MkdirAll(configDir, 0o700))
+	globalIgnore := filepath.Join(configDir, ".dockerignore")
+	require.NoError(t, os.WriteFile(globalIgnore, []byte("**/.idea\n**/.DS_Store\n"), 0o600))
+	t.Cleanup(func() { _ = os.Remove(globalIgnore) })
+
+	destA, destB := t.TempDir(), t.TempDir()
+	out, err := bakeCmd(sb, withDir(dir), withEnv("BUILDX_NO_GLOBAL_DOCKERIGNORE=0"), withArgs(
+		"--progress=rawjson",
+		"--set", "a.output=type=local,dest="+destA,
+		"--set", "b.output=type=local,dest="+destB,
+	))
+	require.NoError(t, err, out)
+	// Both targets can report multiple updates for the same context vertex.
+	contexts := map[digest.Digest]struct{}{}
+	for line := range strings.SplitSeq(out, "\n") {
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var event client.SolveStatus
+		require.NoError(t, json.Unmarshal([]byte(line), &event), line)
+		for _, v := range event.Vertexes {
+			if strings.HasSuffix(v.Name, "] load build context") {
+				contexts[v.Digest] = struct{}{}
+			}
+		}
+	}
+	require.Len(t, contexts, 1, out)
+	for _, output := range []struct{ dir, prefix string }{{destA, "a"}, {destB, "b"}} {
+		require.FileExists(t, filepath.Join(output.dir, output.prefix, "src", "keep.txt"))
+		for _, path := range []string{".dockerignore", "src/.DS_Store", "src/.idea/ws.xml"} {
+			_, err := os.Stat(filepath.Join(output.dir, output.prefix, path))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		}
+	}
 }
 
 func testBakeDeferOutput(t *testing.T, sb integration.Sandbox) {
