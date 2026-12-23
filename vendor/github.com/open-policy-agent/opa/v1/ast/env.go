@@ -14,7 +14,10 @@ import (
 
 // TypeEnv contains type info for static analysis such as type checking.
 type TypeEnv struct {
-	tree       *typeTreeNode
+	tree *typeTreeNode
+	// vars is the tree the types inferred for variables are stored in, which is
+	// tree except in the environments created for with modifiers.
+	vars       *typeTreeNode
 	next       *TypeEnv
 	newChecker func() *typeChecker
 }
@@ -22,8 +25,10 @@ type TypeEnv struct {
 // newTypeEnv returns an empty TypeEnv. The constructor is not exported because
 // type environments should only be created by the type checker.
 func newTypeEnv(f func() *typeChecker) *TypeEnv {
+	tree := newTypeTree()
 	return &TypeEnv{
-		tree:       newTypeTree(),
+		tree:       tree,
+		vars:       tree,
 		newChecker: f,
 	}
 }
@@ -64,12 +69,7 @@ func (env *TypeEnv) GetByValue(v Value) types.Type {
 			static[i] = env.GetByValue(x.Elem(i).Value)
 		}
 
-		var dynamic types.Type
-		if len(static) == 0 {
-			dynamic = types.A
-		}
-
-		return types.NewArray(static, dynamic)
+		return types.NewArray(static, nil)
 
 	case *lazyObj:
 		return env.GetByValue(x.force())
@@ -88,10 +88,6 @@ func (env *TypeEnv) GetByValue(v Value) types.Type {
 			dynamic = types.NewDynamicProperty(env.GetByValue(k.Value), env.GetByValue(v.Value))
 		})
 
-		if len(static) == 0 && dynamic == nil {
-			dynamic = types.NewDynamicProperty(types.A, types.A)
-		}
-
 		return types.NewObject(static, dynamic)
 
 	case *set:
@@ -99,9 +95,6 @@ func (env *TypeEnv) GetByValue(v Value) types.Type {
 		x.Foreach(func(elem *Term) {
 			tpe = types.Or(tpe, env.GetByValue(elem.Value))
 		})
-		if tpe == nil {
-			tpe = types.A
-		}
 		return types.NewSet(tpe)
 
 	// Comprehensions.
@@ -231,7 +224,17 @@ func (env *TypeEnv) wrap() *TypeEnv {
 	cpy := *env
 	cpy.next = env
 	cpy.tree = newTypeTree()
+	cpy.vars = cpy.tree
 	return &cpy
+}
+
+// wrapWith returns a TypeEnv for checking a single expression carrying with
+// modifiers: unlike wrap, the types it infers for variables are kept in the
+// enclosing environment, as those variables outlive the expression.
+func (env *TypeEnv) wrapWith() *TypeEnv {
+	cpy := env.wrap()
+	cpy.vars = env.vars
+	return cpy
 }
 
 // typeTreeNode is used to store type information in a tree.
@@ -243,10 +246,17 @@ type typeTreeNode struct {
 
 func newTypeTree() *typeTreeNode {
 	return &typeTreeNode{
-		key:      nil,
-		value:    nil,
-		children: util.NewHasherMap[Value, *typeTreeNode](ValueEqual),
+		key:   nil,
+		value: nil,
 	}
+}
+
+// putChild allocates children on first use, as most nodes are leaves.
+func (n *typeTreeNode) putChild(child *typeTreeNode) {
+	if n.children == nil {
+		n.children = util.NewHasherMap[Value, *typeTreeNode](ValueEqual)
+	}
+	n.children.Put(child.key, child)
 }
 
 func (n *typeTreeNode) Child(key Value) *typeTreeNode {
@@ -284,7 +294,7 @@ func (n *typeTreeNode) PutOne(key Value, tpe types.Type) {
 	if !ok {
 		child = newTypeTree()
 		child.key = key
-		n.children.Put(key, child)
+		n.putChild(child)
 	} else {
 		child = c
 	}
@@ -295,16 +305,19 @@ func (n *typeTreeNode) PutOne(key Value, tpe types.Type) {
 func (n *typeTreeNode) Put(path Ref, tpe types.Type) {
 	curr := n
 	for _, term := range path {
-		child, ok := curr.children.Get(term.Value)
-		if !ok {
-			child = newTypeTree()
-			child.key = term.Value
-			curr.children.Put(child.key, child)
-		}
-
-		curr = child
+		curr = curr.childOrNew(term.Value)
 	}
 	curr.value = tpe
+}
+
+func (n *typeTreeNode) childOrNew(key Value) *typeTreeNode {
+	child, ok := n.children.Get(key)
+	if !ok {
+		child = newTypeTree()
+		child.key = key
+		n.putChild(child)
+	}
+	return child
 }
 
 // Insert inserts tpe at path in the tree, but also merges the value into any types.Object present along that path.
@@ -317,7 +330,7 @@ func (n *typeTreeNode) Insert(path Ref, tpe types.Type, env *TypeEnv) {
 		if !ok {
 			child = newTypeTree()
 			child.key = term.Value
-			curr.children.Put(child.key, child)
+			curr.putChild(child)
 		} else if child.value != nil && i+1 < len(path) {
 			// If child has an object value, merge the new value into it.
 			cv := child.value
@@ -368,6 +381,8 @@ func (n *typeTreeNode) Insert(path Ref, tpe types.Type, env *TypeEnv) {
 // with an types.Or, instead of being merged.
 // If 'a' is an Any containing an Object, and 'b' is an Object (or vice versa); AND both objects have no
 // static properties, they are merged.
+// If either object has neither static nor dynamic properties, it is the empty object type, and the other
+// type is returned unchanged.
 // If 'a' and 'b' are different types, they are joined with an types.Or.
 func mergeTypes(a, b types.Type) types.Type {
 	if a == nil {
@@ -388,25 +403,33 @@ func mergeTypes(a, b types.Type) types.Type {
 
 	switch a := a.(type) {
 	case *types.Object:
+		aDynProps := a.DynamicProperties()
 		if bObj, ok := b.(*types.Object); ok && len(a.StaticProperties()) == 0 && len(bObj.StaticProperties()) == 0 {
-			if len(a.StaticProperties()) > 0 || len(bObj.StaticProperties()) > 0 {
-				return types.Or(a, bObj)
+			bDynProps := bObj.DynamicProperties()
+
+			// An object type with neither static nor dynamic properties is the
+			// empty object, which the other object type already covers.
+			if aDynProps == nil {
+				return bObj
+			}
+			if bDynProps == nil {
+				return a
 			}
 
-			aDynProps := a.DynamicProperties()
-			bDynProps := bObj.DynamicProperties()
 			dynProps := types.NewDynamicProperty(
 				types.Or(aDynProps.Key, bDynProps.Key),
 				mergeTypes(aDynProps.Value, bDynProps.Value),
 			)
 			return types.NewObject(nil, dynProps)
-		} else if bAny, ok := b.(types.Any); ok && len(a.StaticProperties()) == 0 {
+		} else if bAny, ok := b.(types.Any); ok && len(a.StaticProperties()) == 0 && aDynProps != nil {
 			// If a is an object type with no static components ...
 			for _, t := range bAny {
 				if tObj, ok := t.(*types.Object); ok && len(tObj.StaticProperties()) == 0 {
 					// ... and b is a types.Any containing an object with no static components, we merge them.
-					aDynProps := a.DynamicProperties()
 					tDynProps := tObj.DynamicProperties()
+					if tDynProps == nil {
+						continue
+					}
 					tDynProps.Key = types.Or(tDynProps.Key, aDynProps.Key)
 					tDynProps.Value = types.Or(tDynProps.Value, aDynProps.Value)
 					return bAny
@@ -530,6 +553,11 @@ func selectRef(tpe types.Type, ref Ref) types.Type {
 
 	switch head.Value.(type) {
 	case Var, Ref, *Array, Object, Set:
+		if isEmptyCollectionType(tpe) {
+			// Iterating a collection that holds nothing yields nothing, so
+			// the element type is unconstrained rather than unknown.
+			return types.A
+		}
 		return selectRef(types.Values(tpe), tail)
 	default:
 		return selectRef(selectConstant(tpe, head), tail)
