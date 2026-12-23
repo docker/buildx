@@ -727,6 +727,38 @@ func TestPushOverride(t *testing.T) {
 		require.Equal(t, []string{"type=image,push=true"}, stringify(m["bar"].Outputs))
 	})
 
+	t.Run("duplicate images preserve output order", func(t *testing.T) {
+		fp := File{
+			Name: "docker-bake.hcl",
+			Data: []byte(`target "app" {
+				output = [
+					"type=image,push=true",
+					"type=image,push=false",
+					"type=registry",
+					"type=local,dest=first",
+					"type=local,dest=second",
+				]
+			}`),
+		}
+		for _, push := range []string{"false", "true"} {
+			t.Run(push, func(t *testing.T) {
+				m, _, err := ReadTargets(t.Context(), []File{fp}, []string{"app"}, []string{"app.push=" + push}, nil, nil, &EntitlementConf{})
+				require.NoError(t, err)
+
+				want := []string{"type=image,push=" + push}
+				if push == "true" {
+					want = append(want, "type=registry")
+				}
+				want = append(want, "type=local,dest=first", "type=local,dest=second")
+				outputs := m["app"].Outputs
+				require.Len(t, outputs, len(want))
+				for i, output := range outputs {
+					require.Equal(t, want[i], output.String())
+				}
+			})
+		}
+	})
+
 	t.Run("inherited outputs", func(t *testing.T) {
 		fp := File{
 			Name: "docker-bake.hcl",
