@@ -52,11 +52,13 @@ type ResultHandle struct {
 
 	cleanups   []func()
 	cleanupsMu sync.Mutex
+	done       bool
 }
 
 func (r *ResultHandle) Done() {
 	r.doneOnce.Do(func() {
 		r.cleanupsMu.Lock()
+		r.done = true
 		cleanups := r.cleanups
 		r.cleanups = nil
 		r.cleanupsMu.Unlock()
@@ -66,10 +68,14 @@ func (r *ResultHandle) Done() {
 	})
 }
 
-func (r *ResultHandle) registerCleanup(f func()) {
+func (r *ResultHandle) registerCleanup(f func()) bool {
 	r.cleanupsMu.Lock()
+	defer r.cleanupsMu.Unlock()
+	if r.done {
+		return false
+	}
 	r.cleanups = append(r.cleanups, f)
-	r.cleanupsMu.Unlock()
+	return true
 }
 
 func (r *ResultHandle) NewContainer(ctx context.Context, cfg *InvokeConfig) (gateway.Container, error) {
