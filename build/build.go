@@ -435,7 +435,7 @@ func toRepoOnly(in string) (string, error) {
 	return strings.Join(out, ","), nil
 }
 
-func prepareMultiDriverExports(so *client.SolveOpt, pushNames *string, insecurePush *bool) error {
+func prepareMultiDriverExports(so *client.SolveOpt, pushNames *string, insecurePush *bool, pushByDigest *bool) error {
 	var pushPrepared bool
 	for i := range so.Exports {
 		e := &so.Exports[i]
@@ -456,6 +456,10 @@ func prepareMultiDriverExports(so *client.SolveOpt, pushNames *string, insecureP
 				}
 				if ok, _ := strconv.ParseBool(e.Attrs["registry.insecure"]); ok {
 					*insecurePush = true
+				}
+				// Read the user flag before this export is rewritten to push-by-digest.
+				if ok, _ := strconv.ParseBool(e.Attrs["push-by-digest"]); ok {
+					*pushByDigest = true
 				}
 			}
 			names, err := toRepoOnly(e.Attrs["name"])
@@ -775,13 +779,14 @@ func Build(ctx context.Context, nodes []builder.Node, opts map[string]Options, d
 
 			var pushNames string
 			var insecurePush bool
+			var pushByDigest bool
 			// Finish setup for every node before starting any build for this target.
 			clients := make([]*client.Client, len(dps))
 			for i, dp := range dps {
 				node := dp.Node()
 				so := reqForNodes[k][i].so
 				if multiDriver {
-					if err := prepareMultiDriverExports(so, &pushNames, &insecurePush); err != nil {
+					if err := prepareMultiDriverExports(so, &pushNames, &insecurePush, &pushByDigest); err != nil {
 						return err
 					}
 				}
@@ -1149,7 +1154,14 @@ func Build(ctx context.Context, nodes []builder.Node, opts map[string]Options, d
 							itpush := imagetools.New(imageopt)
 
 							for _, n := range names {
-								nn, err := imagetools.ParseLocation(n)
+								var nn *imagetools.Location
+								var err error
+								if pushByDigest {
+									// Keep the index untagged so the registry does not update latest.
+									nn, err = imagetools.ParseRepositoryLocation(n)
+								} else {
+									nn, err = imagetools.ParseLocation(n)
+								}
 								if err != nil {
 									return err
 								}
