@@ -103,9 +103,10 @@ func lsCmd(dockerCli command.Cli) *cobra.Command {
 	var options lsOptions
 
 	cmd := &cobra.Command{
-		Use:   "ls",
-		Short: "List builder instances",
-		Args:  cli.ExactArgs(0),
+		Use:     "ls",
+		Aliases: []string{"list"},
+		Short:   "List builder instances",
+		Args:    cli.ExactArgs(0),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runLs(cmd.Context(), dockerCli, options)
 		},
