@@ -34,11 +34,15 @@ if ! docker container inspect "$cacheVolume" >/dev/null 2>/dev/null; then
 fi
 
 k3s=""
+dockerd=""
 k3sKubectl() {
   docker exec "$k3s" kubectl --kubeconfig=/kube/config "$@"
 }
 
 cleanup() {
+  if [ -n "$dockerd" ]; then
+    docker rm -fv "$dockerd"
+  fi
   if [ -n "$k3s" ]; then
     if [ "$1" != "0" ]; then
       k3sKubectl get events -A --request-timeout=10s --sort-by=.lastTimestamp || true
@@ -77,7 +81,11 @@ if [ "$TEST_KUBERNETES" = "1" ]; then
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
     -days 1 -subj /CN=buildx-test -addext "subjectAltName=IP:$nodeIP" \
     -keyout /kube/registry.key -out /kube/registry.crt
-  testOpts=(--network="container:$k3s" --volumes-from="$k3s:ro"
+  # Give the load test a disposable image store without exposing the host
+  # Docker socket or changing the Docker endpoint for the rest of the suite.
+  dockerd=$(docker run -d --privileged --network=none -v /dockerd "$TEST_IMAGE_ID" \
+    dockerd --host=unix:///dockerd/docker.sock --bridge=none --iptables=false --ip6tables=false)
+  testOpts=(--network="container:$k3s" --volumes-from="$k3s:ro" --volumes-from="$dockerd:ro"
     -e KUBECONFIG=/kube/config -e TEST_KUBERNETES=1 -e TEST_HTTP_HOST="$nodeIP"
     -e SSL_CERT_DIR=/etc/ssl/certs:/kube)
 fi

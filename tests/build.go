@@ -1608,6 +1608,21 @@ COPY --from=build /token /
 	})
 }
 
+func buildAndLoadImage(t *testing.T, sb integration.Sandbox, builder string, opts ...cmdOpt) {
+	t.Helper()
+	tag := "buildx/load:" + identity.NewID()
+	dir := tmpdir(t, fstest.CreateFile("Dockerfile", []byte("FROM scratch\nCOPY Dockerfile /Dockerfile\n"), 0o600))
+	out, err := buildCmd(sb, append(opts, withArgs("--builder="+builder, "--load", "--label=builder="+builder, "-t", tag, dir))...)
+	require.NoError(t, err, out)
+	defer func() {
+		out, err := dockerCmd(sb, append(opts, withArgs("image", "rm", tag))...).CombinedOutput()
+		require.NoError(t, err, string(out))
+	}()
+	dt, err := dockerCmd(sb, append(opts, withArgs("image", "inspect", tag, "--format={{.Config.Labels.builder}}"))...).CombinedOutput()
+	require.NoError(t, err, string(dt))
+	require.Equal(t, builder, strings.TrimSpace(string(dt)))
+}
+
 func testBuildDefaultLoad(t *testing.T, sb integration.Sandbox) {
 	if !isDockerWorker(sb) {
 		t.Skip("only testing with docker workers")

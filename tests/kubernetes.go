@@ -26,6 +26,7 @@ import (
 
 var kubernetesTests = []func(t *testing.T, sb integration.Sandbox){
 	testKubernetesBuildkitdConfig,
+	testKubernetesLoad,
 	testKubernetesRebootstrap,
 	testKubernetesBootstrapFailure,
 	testKubernetesPersistentStorage,
@@ -44,6 +45,10 @@ func testKubernetesBuildkitdConfig(t *testing.T, sb integration.Sandbox) {
 	cmd.Stdin = strings.NewReader("FROM busybox:buildx-test\nRUN true\n")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
+}
+
+func testKubernetesLoad(t *testing.T, sb integration.Sandbox) {
+	buildAndLoadImage(t, sb, sb.Address(), withEnv("DOCKER_HOST=unix:///dockerd/docker.sock"))
 }
 
 func testKubernetesRebootstrap(t *testing.T, sb integration.Sandbox) {

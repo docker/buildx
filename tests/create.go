@@ -31,6 +31,7 @@ var createTests = []func(t *testing.T, sb integration.Sandbox){
 	testCreateRestartAlways,
 	testCreateCopiesBuildkitdConfigFiles,
 	testCreateRemoteContainer,
+	testCreateRemoteTCP,
 	testCreateWithProvenanceGHA,
 	testCreateCustomImageWithDefaultPolicy,
 }
@@ -155,6 +156,36 @@ func testCreateRemoteContainer(t *testing.T, sb integration.Sandbox) {
 		}
 	}
 	require.Fail(t, "remote builder is not running")
+}
+
+func testCreateRemoteTCP(t *testing.T, sb integration.Sandbox) {
+	if !isDockerContainerWorker(sb) {
+		t.Skip("requires the docker-container worker's BuildKit image and Docker daemon")
+	}
+
+	// Use the image already pulled by the worker. Only expose BuildKit to
+	// the test client on the disposable daemon's loopback interface.
+	cmd := dockerCmd(sb, withArgs("run", "-d", "--privileged", "-p", "127.0.0.1::1234",
+		bkimage.DefaultImage, "--addr", "tcp://0.0.0.0:1234"))
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	id := strings.TrimSpace(string(out))
+	defer func() {
+		out, err := dockerCmd(sb, withArgs("rm", "-fv", id)).CombinedOutput()
+		require.NoError(t, err, string(out))
+	}()
+
+	addr, err := dockerCmd(sb, withArgs("port", id, "1234/tcp")).Output()
+	require.NoError(t, err)
+	name := "remote-tcp-" + identity.NewID()
+	result, err := createCmd(sb, withArgs("--driver=remote", "--name="+name, "--bootstrap", "tcp://"+strings.TrimSpace(string(addr))))
+	require.NoError(t, err, result)
+	defer func() {
+		out, err := rmCmd(sb, withArgs(name))
+		require.NoError(t, err, out)
+	}()
+	buildAndLoadImage(t, sb, name)
 }
 
 func testCreateCustomImageWithDefaultPolicy(t *testing.T, sb integration.Sandbox) {
