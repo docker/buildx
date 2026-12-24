@@ -18,6 +18,7 @@ import (
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/plugins/content/local"
 	"github.com/containerd/continuity/fs/fstest"
+	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/creack/pty"
 	"github.com/docker/buildx/localstate"
@@ -66,6 +67,7 @@ var buildTests = []func(t *testing.T, sb integration.Sandbox){
 	testBuildLocalExportDeleteMode,
 	testBuildRegistryExport,
 	testBuildMultiNodeMultiTagRegistryExport,
+	testBuildMultiNodePushByDigest,
 	testBuildRegistryExportAttestations,
 	testBuildRegistryExportNoDefaultOCIArtifact,
 	testBuildMultiNodePushFailureDoesNotPublishTag,
@@ -656,6 +658,46 @@ LABEL org.mobyproject.buildkit.test.platform=$TARGETPLATFORM
 	dgst := inspectDigest(target1)
 	require.Equal(t, dgst, inspectDigest(target2))
 	require.Equal(t, dgst, inspectDigest(target3))
+}
+
+func testBuildMultiNodePushByDigest(t *testing.T, sb integration.Sandbox) {
+	if !isRemoteMultiNodeWorker(sb) {
+		t.Skip("only testing with remote multi-node worker")
+	}
+
+	registry, err := sb.NewRegistry()
+	if errors.Is(err, integration.ErrRequirements) {
+		t.Skip(err.Error())
+	}
+	require.NoError(t, err)
+
+	dir := tmpdir(t, fstest.CreateFile("Dockerfile", []byte("FROM scratch"), 0o600))
+	target := registry + "/buildx/multinode-digest"
+	metadata := filepath.Join(t.TempDir(), "md.json")
+	out, err := buildCmd(sb, withArgs(
+		"--platform=linux/amd64,linux/arm64",
+		"--provenance=false",
+		"--output=type=image,push=true,push-by-digest=true,name="+target,
+		"--metadata-file", metadata,
+		dir,
+	))
+	require.NoError(t, err, out)
+
+	dt, err := os.ReadFile(metadata)
+	require.NoError(t, err)
+	var md struct {
+		Digest digest.Digest `json:"containerimage.digest"`
+	}
+	require.NoError(t, json.Unmarshal(dt, &md))
+	desc, provider, err := contentutil.ProviderFromRef(sb.Context(), target+"@"+md.Digest.String())
+	require.NoError(t, err)
+	imgs, err := testutil.ReadImages(sb.Context(), provider, desc)
+	require.NoError(t, err)
+	require.NotNil(t, imgs.Find("linux/amd64"))
+	require.NotNil(t, imgs.Find("linux/arm64"))
+
+	_, _, err = contentutil.ProviderFromRef(sb.Context(), target+":latest")
+	require.ErrorIs(t, err, errdefs.ErrNotFound)
 }
 
 func testBuildRegistryExportAttestations(t *testing.T, sb integration.Sandbox) {
