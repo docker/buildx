@@ -1323,6 +1323,7 @@ func handleLowercaseDockerfile(dir, p string) string {
 	if err != nil {
 		return p
 	}
+	defer f.Close()
 
 	names, err := f.Readdirnames(-1)
 	if err != nil {
