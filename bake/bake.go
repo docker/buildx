@@ -1462,6 +1462,11 @@ func (t *Target) AddOverrides(overrides map[string]Override, ent *EntitlementCon
 	if loadOverride != nil {
 		t.Outputs = setLoadOverride(t.Outputs, *loadOverride)
 	}
+	if len(secretOverrides) > 0 {
+		// Normalize into a fresh slice so overrides apply to the last entry
+		// for each ID without changing secrets inherited by other targets.
+		t.Secrets = t.Secrets.Normalize()
+	}
 	for id, o := range secretOverrides {
 		if err := t.updateSecret(id, o.Value); err != nil {
 			return err
@@ -1481,7 +1486,7 @@ func (t *Target) updateSecret(id, value string) error {
 		return errors.Errorf("invalid format for secret, expecting secret.<id>=<value>")
 	}
 
-	for _, s := range t.Secrets {
+	for i, s := range t.Secrets {
 		if s.ID != id {
 			continue
 		}
@@ -1494,8 +1499,8 @@ func (t *Target) updateSecret(id, value string) error {
 			return errors.Errorf("secret override id %q does not match declared secret %q", next.ID, id)
 		}
 
-		s.Env = next.Env
-		s.FilePath = next.FilePath
+		next.ID = id
+		t.Secrets[i] = &next
 		return nil
 	}
 
@@ -1981,49 +1986,38 @@ func removeDupesStr(s []string) []string {
 }
 
 func setPushOverride(outputs []*buildflags.ExportEntry, push bool) []*buildflags.ExportEntry {
-	if !push {
-		// Disable push for any relevant export types
-		for i := 0; i < len(outputs); {
-			output := outputs[i]
-			switch output.Type {
-			case "registry":
-				// Filter out registry output type
-				outputs[i], outputs[len(outputs)-1] = outputs[len(outputs)-1], outputs[i]
-				outputs = outputs[:len(outputs)-1]
-				continue
-			case "image":
-				// Override push attribute
-				output.Attrs["push"] = "false"
-			}
-			i++
-		}
-		return outputs
-	}
-
-	// Force push to be enabled
-	setPush := true
+	// Add an image output only when pushing with no outputs or only docker outputs.
+	addImage := push
+	res := make([]*buildflags.ExportEntry, 0, len(outputs))
 	for _, output := range outputs {
 		if output.Type != "docker" {
-			// If there is an output type that is not docker, don't set "push"
-			setPush = false
+			addImage = false
 		}
-
-		// Set push attribute for image
-		if output.Type == "image" {
-			output.Attrs["push"] = "true"
+		switch output.Type {
+		case "registry":
+			if !push {
+				continue
+			}
+		case "image":
+			// Other targets may inherit the same entry and attributes.
+			image := *output
+			image.Attrs = make(map[string]string, len(output.Attrs)+1)
+			maps.Copy(image.Attrs, output.Attrs)
+			image.Attrs["push"] = strconv.FormatBool(push)
+			output = &image
 		}
+		res = append(res, output)
 	}
 
-	if setPush {
-		// No existing output that pushes so add one
-		outputs = append(outputs, &buildflags.ExportEntry{
+	if addImage {
+		res = append(res, &buildflags.ExportEntry{
 			Type: "image",
 			Attrs: map[string]string{
 				"push": "true",
 			},
 		})
 	}
-	return outputs
+	return res
 }
 
 func setLoadOverride(outputs []*buildflags.ExportEntry, load bool) []*buildflags.ExportEntry {

@@ -483,6 +483,18 @@ target "webapp" {
 		require.Empty(t, ent.FSRead)
 	})
 
+	t.Run("SecretSourceOverrideDuplicateID", func(t *testing.T) {
+		ent := &EntitlementConf{}
+		m, _, err := ReadTargets(ctx, []File{fp}, []string{"webapp"}, []string{
+			"webapp.secret=id=FOO,env=FIRST",
+			"webapp.secret=id=FOO,src=/tmp/foo",
+			"webapp.secret.FOO=env=BAR",
+		}, nil, nil, ent)
+		require.NoError(t, err)
+		require.Equal(t, []string{"id=FOO,env=BAR"}, stringify(m["webapp"].Secrets))
+		require.Empty(t, ent.FSRead)
+	})
+
 	t.Run("SecretSourceOverrideUndeclared", func(t *testing.T) {
 		_, _, err := ReadTargets(ctx, []File{fp}, []string{"webapp"}, []string{"webapp.secret.BAR=env=BAR"}, nil, nil, &EntitlementConf{})
 		require.Error(t, err)
@@ -725,6 +737,134 @@ func TestPushOverride(t *testing.T) {
 		require.Equal(t, []string{"type=local,dest=out"}, stringify(m["foo"].Outputs))
 		require.Equal(t, 1, len(m["bar"].Outputs))
 		require.Equal(t, []string{"type=image,push=true"}, stringify(m["bar"].Outputs))
+	})
+
+	t.Run("duplicate images preserve output order", func(t *testing.T) {
+		fp := File{
+			Name: "docker-bake.hcl",
+			Data: []byte(`target "app" {
+				output = [
+					"type=image,push=true",
+					"type=image,push=false",
+					"type=registry",
+					"type=local,dest=first",
+					"type=local,dest=second",
+				]
+			}`),
+		}
+		for _, push := range []string{"false", "true"} {
+			t.Run(push, func(t *testing.T) {
+				m, _, err := ReadTargets(t.Context(), []File{fp}, []string{"app"}, []string{"app.push=" + push}, nil, nil, &EntitlementConf{})
+				require.NoError(t, err)
+
+				want := []string{"type=image,push=" + push}
+				if push == "true" {
+					want = append(want, "type=registry")
+				}
+				want = append(want, "type=local,dest=first", "type=local,dest=second")
+				require.Equal(t, want, stringifyInOrder(m["app"].Outputs))
+			})
+		}
+	})
+
+	t.Run("inherited outputs", func(t *testing.T) {
+		fp := File{
+			Name: "docker-bake.hcl",
+			Data: []byte(
+				`target "_common" {
+				output = ["type=registry", "type=image,name=foo", "type=local,dest=out"]
+			}
+			target "api" {
+				inherits = ["_common"]
+			}
+			target "app" {
+				inherits = ["_common"]
+			}
+			target "combined" {
+				inherits = ["app", "api"]
+			}`),
+		}
+		// In combined, both parents share _common and api supplies the final outputs.
+		original := []string{"type=registry", "type=image,name=foo", "type=local,dest=out"}
+		for _, targets := range [][]string{
+			{
+				"api",
+				"app",
+				"combined",
+			},
+			{
+				"app",
+				"api",
+				"combined",
+			},
+		} {
+			for _, tc := range []struct {
+				override string
+				want     []string
+			}{
+				{
+					override: "app.push=true",
+					want:     []string{"type=registry", "type=image,name=foo,push=true", "type=local,dest=out"},
+				},
+				{
+					override: "app.push=false",
+					want:     []string{"type=image,name=foo,push=false", "type=local,dest=out"},
+				},
+			} {
+				t.Run(strings.Join(targets, ",")+"/"+tc.override, func(t *testing.T) {
+					m, _, err := ReadTargets(t.Context(), []File{fp}, targets, []string{tc.override}, nil, nil, &EntitlementConf{})
+					require.NoError(t, err)
+					require.Equal(t, original, stringifyInOrder(m["api"].Outputs))
+					require.Equal(t, original, stringifyInOrder(m["combined"].Outputs))
+					require.Equal(t, tc.want, stringifyInOrder(m["app"].Outputs))
+				})
+			}
+		}
+	})
+}
+
+func TestSecretSourceOverrideInherited(t *testing.T) {
+	fp := File{
+		Name: "docker-bake.hcl",
+		Data: []byte(
+			`target "_common" {
+			secret = ["id=token,env=COMMON_TOKEN"]
+		}
+		target "api" {
+			inherits = ["_common"]
+		}
+		target "app" {
+			inherits = ["_common"]
+		}
+		target "combined" {
+			inherits = ["app", "api"]
+		}`),
+	}
+	overrides := []string{"app.secret.token=env=APP_TOKEN"}
+	for _, targets := range [][]string{
+		{
+			"api",
+			"app",
+		},
+		{
+			"app",
+			"api",
+		},
+	} {
+		t.Run(strings.Join(targets, ","), func(t *testing.T) {
+			m, _, err := ReadTargets(t.Context(), []File{fp}, targets, overrides, nil, nil, &EntitlementConf{})
+			require.NoError(t, err)
+			require.Equal(t, []string{"id=token,env=COMMON_TOKEN"}, stringify(m["api"].Secrets))
+			require.Equal(t, []string{"id=token,env=APP_TOKEN"}, stringify(m["app"].Secrets))
+		})
+	}
+
+	t.Run("shared ancestor", func(t *testing.T) {
+		// Both parents reuse _common in one resolution. The last parent, api,
+		// must still supply the original secret after overriding app.
+		m, _, err := ReadTargets(t.Context(), []File{fp}, []string{"combined"}, overrides, nil, nil, &EntitlementConf{})
+		require.NoError(t, err)
+		require.Equal(t, []string{"id=token,env=COMMON_TOKEN"}, stringify(m["combined"].Secrets))
 	})
 }
 
@@ -3150,10 +3290,15 @@ func TestRemoteURLWithSubdir(t *testing.T) {
 }
 
 func stringify[V fmt.Stringer](values []V) []string {
+	s := stringifyInOrder(values)
+	sort.Strings(s)
+	return s
+}
+
+func stringifyInOrder[V fmt.Stringer](values []V) []string {
 	s := make([]string, len(values))
 	for i, v := range values {
 		s[i] = v.String()
 	}
-	sort.Strings(s)
 	return s
 }
