@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
+	"maps"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"text/template"
+	"unicode"
 
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/platforms"
@@ -69,18 +72,7 @@ func (p *Printer) Print(raw bool, out io.Writer) error {
 	}
 
 	if p.format == "" {
-		w := tabwriter.NewWriter(out, 0, 0, 1, ' ', 0)
-		_, _ = fmt.Fprintf(w, "Name:\t%s\n", p.ref.String())
-		_, _ = fmt.Fprintf(w, "MediaType:\t%s\n", p.manifest.MediaType)
-		_, _ = fmt.Fprintf(w, "Digest:\t%s\n", p.manifest.Digest)
-		_ = w.Flush()
-		switch p.manifest.MediaType {
-		case images.MediaTypeDockerSchema2ManifestList, ocispecs.MediaTypeImageIndex:
-			if err := p.printManifestList(out); err != nil {
-				return err
-			}
-		}
-		return nil
+		return p.printDefault(out)
 	}
 
 	res, err := newLoader(p.resolver).Load(p.ctx, p.name)
@@ -126,18 +118,7 @@ func (p *Printer) Print(raw bool, out io.Writer) error {
 	switch {
 	// TODO: print formatted config
 	case isWholeManifestTemplate(format):
-		w := tabwriter.NewWriter(out, 0, 0, 1, ' ', 0)
-		_, _ = fmt.Fprintf(w, "Name:\t%s\n", p.ref.String())
-		switch {
-		case isWholeManifestTemplate(format):
-			_, _ = fmt.Fprintf(w, "MediaType:\t%s\n", p.manifest.MediaType)
-			_, _ = fmt.Fprintf(w, "Digest:\t%s\n", p.manifest.Digest)
-			_ = w.Flush()
-			switch p.manifest.MediaType {
-			case images.MediaTypeDockerSchema2ManifestList, ocispecs.MediaTypeImageIndex:
-				_ = p.printManifestList(out)
-			}
-		}
+		return p.printDefault(out)
 	default:
 		if len(res.platforms) > 1 {
 			return tpl.Execute(out, tplInputs{
@@ -158,12 +139,26 @@ func (p *Printer) Print(raw bool, out io.Writer) error {
 			result:   res,
 		})
 	}
-
-	return nil
 }
 
 func isWholeManifestTemplate(format string) bool {
 	return regexp.MustCompile(`^\{\{\s*\.Manifest\s*\}\}$`).MatchString(strings.TrimSpace(format))
+}
+
+func (p *Printer) printDefault(out io.Writer) error {
+	w := tabwriter.NewWriter(out, 0, 0, 1, ' ', 0)
+	_, _ = fmt.Fprintf(w, "Name:\t%s\n", p.ref.String())
+	_, _ = fmt.Fprintf(w, "MediaType:\t%s\n", p.manifest.MediaType)
+	_, _ = fmt.Fprintf(w, "Digest:\t%s\n", p.manifest.Digest)
+	printAnnotations(w, out, "", p.index.Annotations)
+	_ = w.Flush()
+	switch p.manifest.MediaType {
+	case images.MediaTypeDockerSchema2ManifestList, ocispecs.MediaTypeImageIndex:
+		if err := p.printManifestList(out); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *Printer) printManifestList(out io.Writer) error {
@@ -172,7 +167,7 @@ func (p *Printer) printManifestList(out io.Writer) error {
 	_, _ = fmt.Fprintf(w, "Manifests:\t\n")
 	_ = w.Flush()
 
-	w = tabwriter.NewWriter(os.Stdout, 0, 0, 1, ' ', 0)
+	w = tabwriter.NewWriter(out, 0, 0, 1, ' ', 0)
 	for i, m := range p.index.Manifests {
 		if i != 0 {
 			_, _ = fmt.Fprintf(w, "\t\n")
@@ -191,21 +186,43 @@ func (p *Printer) printManifestList(out io.Writer) error {
 			if len(p.OSFeatures) > 0 {
 				_, _ = fmt.Fprintf(w, "%sOSFeatures:\t%s\n", defaultPfx, strings.Join(p.OSFeatures, ", "))
 			}
-			if len(m.URLs) > 0 {
-				_, _ = fmt.Fprintf(w, "%sURLs:\t%s\n", defaultPfx, strings.Join(m.URLs, ", "))
-			}
-			if len(m.Annotations) > 0 {
-				_, _ = fmt.Fprintf(w, "%sAnnotations:\t\n", defaultPfx)
-				_ = w.Flush()
-				w2 := tabwriter.NewWriter(os.Stdout, 0, 0, 1, ' ', 0)
-				for k, v := range m.Annotations {
-					_, _ = fmt.Fprintf(w2, "%s%s:\t%s\n", defaultPfx+defaultPfx, k, v)
-				}
-				_ = w2.Flush()
-			}
 		}
+		if len(m.URLs) > 0 {
+			_, _ = fmt.Fprintf(w, "%sURLs:\t%s\n", defaultPfx, strings.Join(m.URLs, ", "))
+		}
+		printAnnotations(w, out, defaultPfx, m.Annotations)
 	}
 	return w.Flush()
+}
+
+func printAnnotations(w *tabwriter.Writer, out io.Writer, pfx string, annotations map[string]string) {
+	if len(annotations) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "%sAnnotations:\t\n", pfx)
+	_ = w.Flush()
+	w2 := tabwriter.NewWriter(out, 0, 0, 1, ' ', 0)
+	for _, k := range slices.Sorted(maps.Keys(annotations)) {
+		_, _ = fmt.Fprintf(w2, "%s%s:\t%s\n", pfx+defaultPfx, escapeControl(k), escapeControl(annotations[k]))
+	}
+	_ = w2.Flush()
+}
+
+func escapeControl(s string) string {
+	if !strings.ContainsFunc(s, unicode.IsControl) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 type tplInput struct {
