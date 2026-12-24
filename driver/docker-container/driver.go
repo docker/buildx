@@ -229,14 +229,12 @@ func (d *Driver) create(ctx context.Context, l progress.SubLogger) error {
 		if len(d.gpus) > 0 && d.hasGPUCapability(ctx, cfg.Image, d.gpus) {
 			hc.DeviceRequests = d.gpus
 		}
+		hc.CgroupParent = d.cgroupParent
 		if resp, err := d.DockerAPI.Info(ctx, dockerclient.InfoOptions{}); err == nil {
-			if resp.Info.CgroupDriver == "cgroupfs" {
+			if hc.CgroupParent == "" && resp.Info.CgroupDriver == "cgroupfs" {
 				// Place all buildkit containers inside this cgroup by default so limits can be attached
 				// to all build activity on the host.
 				hc.CgroupParent = "/docker/buildx"
-				if d.cgroupParent != "" {
-					hc.CgroupParent = d.cgroupParent
-				}
 			}
 
 			for _, f := range security.DecodeOptions(resp.Info.SecurityOptions) {
