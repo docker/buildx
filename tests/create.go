@@ -27,12 +27,49 @@ func createCmd(sb integration.Sandbox, opts ...cmdOpt) (string, error) {
 }
 
 var createTests = []func(t *testing.T, sb integration.Sandbox){
+	testCreateCgroupParent,
 	testCreateMemoryLimit,
 	testCreateRestartAlways,
 	testCreateCopiesBuildkitdConfigFiles,
 	testCreateRemoteContainer,
 	testCreateWithProvenanceGHA,
 	testCreateCustomImageWithDefaultPolicy,
+}
+
+func testCreateCgroupParent(t *testing.T, sb integration.Sandbox) {
+	if !isDockerContainerWorker(sb) {
+		t.Skip("only testing with docker-container worker")
+	}
+
+	dt, err := dockerCmd(sb, withArgs("info", "--format", "{{.CgroupDriver}}")).Output()
+	require.NoError(t, err)
+	cgroupDriver := strings.TrimSpace(string(dt))
+	t.Logf("Docker cgroup driver: %s", cgroupDriver)
+	var parent string
+	switch cgroupDriver {
+	case "systemd":
+		parent = "buildxtest.slice"
+	case "cgroupfs":
+		parent = "/buildxtest"
+	default:
+		t.Skipf("unsupported cgroup driver %q", cgroupDriver)
+	}
+
+	out, err := createCmd(sb, withArgs("--driver", "docker-container", "--driver-opt", "cgroup-parent="+parent))
+	require.NoError(t, err, out)
+	builderName := strings.TrimSpace(out)
+	t.Cleanup(func() {
+		out, err := rmCmd(sb, withArgs(builderName))
+		require.NoError(t, err, out)
+	})
+
+	out, err = inspectCmd(sb, withArgs(builderName, "--bootstrap"))
+	require.NoError(t, err, out)
+
+	container := driver.BuilderName(builderName) + "0"
+	dt, err = dockerCmd(sb, withArgs("container", "inspect", "--format", "{{.HostConfig.CgroupParent}}", container)).Output()
+	require.NoError(t, err)
+	require.Equal(t, parent, strings.TrimSpace(string(dt)))
 }
 
 func testCreateMemoryLimit(t *testing.T, sb integration.Sandbox) {

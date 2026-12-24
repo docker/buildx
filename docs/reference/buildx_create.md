@@ -191,6 +191,13 @@ placement changes.
 Uses a BuildKit container that will be spawned via Docker. With this driver,
 both building multi-platform images and exporting cache are supported.
 
+Use `--driver-opt cgroup-parent=<parent>` to set the parent cgroup when
+Buildx creates the BuildKit container. This option doesn't move an existing
+container. With the `systemd` cgroup driver, Docker requires a slice name
+such as `my-buildkit.slice` and rejects paths such as `/docker/buildx`.
+If you omit the option, Buildx uses `/docker/buildx` with `cgroupfs` and
+leaves the parent up to Docker otherwise.
+
 Unlike `docker` driver, built images will not automatically appear in
 `docker images` and [`build --load`](buildx_build.md#load) needs to be used
 to achieve that.
