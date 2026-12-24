@@ -419,12 +419,15 @@ func validateTargetLinks(reqForNodes map[string][]*reqForNode, drivers map[strin
 	return nil
 }
 
-func toRepoOnly(in string) (string, error) {
+func toRepoOnly(in string, byDigest bool) (string, error) {
 	m := map[string]struct{}{}
 	for ref := range strings.SplitSeq(in, ",") {
 		n, err := reference.ParseNormalizedNamed(ref)
 		if err != nil {
 			return "", err
+		}
+		if byDigest && !reference.IsNameOnly(n) {
+			return "", errors.Errorf("can't push tagged ref %s by digest", n)
 		}
 		m[n.Name()] = struct{}{}
 	}
@@ -435,7 +438,13 @@ func toRepoOnly(in string) (string, error) {
 	return strings.Join(out, ","), nil
 }
 
-func prepareMultiDriverExports(so *client.SolveOpt, pushNames *string, insecurePush *bool) error {
+type multiDriverPush struct {
+	names    string
+	insecure bool
+	byDigest bool
+}
+
+func prepareMultiDriverExports(so *client.SolveOpt, push *multiDriverPush) error {
 	var pushPrepared bool
 	for i := range so.Exports {
 		e := &so.Exports[i]
@@ -449,16 +458,25 @@ func prepareMultiDriverExports(so *client.SolveOpt, pushNames *string, insecureP
 			if ok, _ := strconv.ParseBool(e.Attrs["push"]); !ok {
 				continue
 			}
-			if *pushNames == "" {
-				*pushNames = e.Attrs["name"]
-				if *pushNames == "" {
+			if push.names == "" {
+				push.names = e.Attrs["name"]
+				if push.names == "" {
 					return errors.Errorf("tag is needed when pushing to registry")
 				}
-				if ok, _ := strconv.ParseBool(e.Attrs["registry.insecure"]); ok {
-					*insecurePush = true
+				push.insecure, _ = strconv.ParseBool(e.Attrs["registry.insecure"])
+				// All nodes push by digest, but the merged index follows the user's export.
+				if v, ok := e.Attrs["push-by-digest"]; ok {
+					if v == "" {
+						v = "true"
+					}
+					var err error
+					push.byDigest, err = strconv.ParseBool(v)
+					if err != nil {
+						return errors.Wrap(err, "non-bool value specified for push-by-digest")
+					}
 				}
 			}
-			names, err := toRepoOnly(e.Attrs["name"])
+			names, err := toRepoOnly(e.Attrs["name"], push.byDigest)
 			if err != nil {
 				return err
 			}
@@ -773,15 +791,14 @@ func Build(ctx context.Context, nodes []builder.Node, opts map[string]Options, d
 				}
 			}()
 
-			var pushNames string
-			var insecurePush bool
+			var push multiDriverPush
 			// Finish setup for every node before starting any build for this target.
 			clients := make([]*client.Client, len(dps))
 			for i, dp := range dps {
 				node := dp.Node()
 				so := reqForNodes[k][i].so
 				if multiDriver {
-					if err := prepareMultiDriverExports(so, &pushNames, &insecurePush); err != nil {
+					if err := prepareMultiDriverExports(so, &push); err != nil {
 						return err
 					}
 				}
@@ -992,12 +1009,12 @@ func Build(ctx context.Context, nodes []builder.Node, opts map[string]Options, d
 						for _, e := range so.Exports {
 							if e.Type == "moby" && e.Attrs["push"] != "" && !features[driver.DirectPush] {
 								if ok, _ := strconv.ParseBool(e.Attrs["push"]); ok {
-									pushNames = e.Attrs["name"]
-									if pushNames == "" {
+									push.names = e.Attrs["name"]
+									if push.names == "" {
 										return errors.Errorf("tag is needed when pushing to registry")
 									}
 									pw := progress.ResetTime(pw)
-									pushList := strings.Split(pushNames, ",")
+									pushList := strings.Split(push.names, ",")
 									for _, name := range pushList {
 										if err := progress.Wrap(fmt.Sprintf("pushing %s with docker", name), pw.Write, func(l progress.SubLogger) error {
 											return pushWithMoby(ctx, node, name, l)
@@ -1067,8 +1084,8 @@ func Build(ctx context.Context, nodes []builder.Node, opts map[string]Options, d
 					return nil
 				}
 
-				if pushNames != "" {
-					err := progress.Write(pw, fmt.Sprintf("merging manifest list %s", pushNames), func() error {
+				if push.names != "" {
+					err := progress.Write(pw, fmt.Sprintf("merging manifest list %s", push.names), func() error {
 						descs := make([]ocispecs.Descriptor, 0, len(res))
 
 						for _, r := range res {
@@ -1104,9 +1121,9 @@ func Build(ctx context.Context, nodes []builder.Node, opts map[string]Options, d
 								imageopt = dp.Node().ImageOpt
 								break
 							}
-							names := strings.Split(pushNames, ",")
+							names := strings.Split(push.names, ",")
 
-							if insecurePush {
+							if push.insecure {
 								insecureTrue := true
 								httpTrue := true
 								nn, err := reference.ParseNormalizedNamed(names[0])
@@ -1149,6 +1166,10 @@ func Build(ctx context.Context, nodes []builder.Node, opts map[string]Options, d
 							itpush := imagetools.New(imageopt)
 
 							for _, n := range names {
+								if push.byDigest {
+									// Qualify the name before ParseLocation can default it to :latest.
+									n += "@" + desc.Digest.String()
+								}
 								nn, err := imagetools.ParseLocation(n)
 								if err != nil {
 									return err

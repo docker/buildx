@@ -103,19 +103,76 @@ func TestPrepareMultiDriverExportsForEveryNode(t *testing.T) {
 	}
 	solveOpts := []*client.SolveOpt{newSolveOpt(), newSolveOpt()}
 
-	var pushNames string
-	var insecurePush bool
+	var push multiDriverPush
 	for _, so := range solveOpts {
-		require.NoError(t, prepareMultiDriverExports(so, &pushNames, &insecurePush))
+		require.NoError(t, prepareMultiDriverExports(so, &push))
 	}
 
-	require.Equal(t, taggedName, pushNames)
-	require.True(t, insecurePush)
+	require.Equal(t, taggedName, push.names)
+	require.True(t, push.insecure)
+	require.False(t, push.byDigest)
 	for _, so := range solveOpts {
 		require.Equal(t, "registry.example.com/user/app", so.Exports[0].Attrs["name"])
 		require.Equal(t, "true", so.Exports[0].Attrs["push-by-digest"])
 		require.Equal(t, secondaryName, so.Exports[1].Attrs["name"])
 		require.NotContains(t, so.Exports[1].Attrs, "push-by-digest")
+	}
+}
+
+func TestPrepareMultiDriverExportsPushByDigest(t *testing.T) {
+	const repo = "registry.example.com:5000/user/app"
+	for _, tt := range []struct {
+		name     string
+		ref      string
+		value    string
+		byDigest bool
+		wantErr  string
+	}{
+		{
+			name:     "enabled",
+			ref:      repo,
+			value:    "true",
+			byDigest: true,
+		},
+		{
+			name:     "empty",
+			ref:      repo,
+			value:    "",
+			byDigest: true,
+		},
+		{
+			name:  "disabled",
+			ref:   repo + ":latest",
+			value: "false",
+		},
+		{
+			name:    "tagged",
+			ref:     repo + "," + repo + ":test",
+			value:   "true",
+			wantErr: "can't push tagged ref " + repo + ":test by digest",
+		},
+		{
+			name:    "invalid",
+			ref:     repo,
+			value:   "invalid",
+			wantErr: "non-bool value specified for push-by-digest",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			attrs := map[string]string{"name": tt.ref, "push": "true", "push-by-digest": tt.value}
+			so := &client.SolveOpt{Exports: []client.ExportEntry{{Type: "image", Attrs: attrs}}}
+			var push multiDriverPush
+			err := prepareMultiDriverExports(so, &push)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.byDigest, push.byDigest)
+			require.Equal(t, tt.ref, push.names)
+			require.Equal(t, repo, attrs["name"])
+			require.Equal(t, "true", attrs["push-by-digest"])
+		})
 	}
 }
 
