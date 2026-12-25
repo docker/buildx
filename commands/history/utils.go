@@ -58,9 +58,20 @@ func queryRecords(ctx context.Context, ref string, nodes []builder.Node, opts *q
 		ref = ""
 	}
 
+	// convert the filters once, the result is shared by all the nodes
 	var filters []string
-	if opts != nil {
-		filters = opts.Filters
+	var matchers []matchFunc
+	if opts != nil && len(opts.Filters) > 0 {
+		var err error
+		filters, matchers, err = dockerFiltersToBuildkit(opts.Filters)
+		if err != nil {
+			return nil, err
+		}
+		sb := bytes.NewBuffer(nil)
+		w := csv.NewWriter(sb)
+		w.Write(filters)
+		w.Flush()
+		filters = []string{strings.TrimSuffix(sb.String(), "\n")}
 	}
 
 	eg, ctx := errgroup.WithContext(ctx)
@@ -73,19 +84,6 @@ func queryRecords(ctx context.Context, ref string, nodes []builder.Node, opts *q
 			c, err := node.Driver.Client(ctx)
 			if err != nil {
 				return err
-			}
-
-			var matchers []matchFunc
-			if len(filters) > 0 {
-				filters, matchers, err = dockerFiltersToBuildkit(filters)
-				if err != nil {
-					return err
-				}
-				sb := bytes.NewBuffer(nil)
-				w := csv.NewWriter(sb)
-				w.Write(filters)
-				w.Flush()
-				filters = []string{strings.TrimSuffix(sb.String(), "\n")}
 			}
 
 			serv, err := c.ControlClient().ListenBuildHistory(ctx, &controlapi.BuildHistoryRequest{
@@ -344,13 +342,23 @@ func timeBasedFilter(key, value, sep string) (matchFunc, error) {
 	}, nil
 }
 
+// cutAny slices s around the separator that appears first. If more than one
+// matches at that position, the longest is used, so "<=" is not cut as "<".
 func cutAny(s string, seps ...string) (before, after, sep string, found bool) {
-	for _, sep := range seps {
-		if before0, after0, ok := strings.Cut(s, sep); ok {
-			return before0, after0, sep, true
+	idx := -1
+	for _, v := range seps {
+		i := strings.Index(s, v)
+		if i < 0 {
+			continue
+		}
+		if idx < 0 || i < idx || (i == idx && len(v) > len(sep)) {
+			idx, sep = i, v
 		}
 	}
-	return s, "", "", false
+	if idx < 0 {
+		return s, "", "", false
+	}
+	return s[:idx], s[idx+len(sep):], sep, true
 }
 
 func loadNodes(ctx context.Context, dockerCli command.Cli, builderName string) ([]builder.Node, error) {
