@@ -47,7 +47,14 @@ type withBearerAuthorizer struct {
 }
 
 func (a *withBearerAuthorizer) Authorize(ctx context.Context, req *http.Request) error {
-	ac, err := a.AuthConfig(ctx, req.Host, nil, nil)
+	// Key the lookup on the request URL host, as the wrapped dockerAuthorizer
+	// does. req.Host is only the Host header, and http.Client leaves it empty
+	// on redirected requests.
+	host := ""
+	if req.URL != nil {
+		host = req.URL.Host
+	}
+	ac, err := a.AuthConfig(ctx, host, nil, nil)
 	if err == nil && ac.RegistryToken != "" {
 		req.Header.Set("Authorization", "Bearer "+ac.RegistryToken)
 		return nil
