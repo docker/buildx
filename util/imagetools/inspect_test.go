@@ -24,6 +24,7 @@ import (
 	"github.com/moby/buildkit/session/auth/authprovider"
 	"github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,6 +84,27 @@ func TestRegistryResolverTLS(t *testing.T) {
 				},
 			},
 		},
+	}})
+	_, desc, err := r.Resolve(t.Context(), host+"/test:latest")
+	require.NoError(t, err)
+	require.Equal(t, digest.FromBytes(manifest), desc.Digest)
+}
+
+func TestResolveWithoutAuth(t *testing.T) {
+	t.Parallel()
+
+	manifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", ocispecs.MediaTypeImageIndex)
+		w.Write(manifest)
+	}))
+	t.Cleanup(srv.Close)
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	plainHTTP := true
+	r := New(Opt{RegistryConfig: map[string]resolver.RegistryConfig{
+		host: {PlainHTTP: &plainHTTP},
 	}})
 	_, desc, err := r.Resolve(t.Context(), host+"/test:latest")
 	require.NoError(t, err)

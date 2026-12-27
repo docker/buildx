@@ -47,10 +47,12 @@ type withBearerAuthorizer struct {
 }
 
 func (a *withBearerAuthorizer) Authorize(ctx context.Context, req *http.Request) error {
-	ac, err := a.AuthConfig(ctx, req.Host, nil, nil)
-	if err == nil && ac.RegistryToken != "" {
-		req.Header.Set("Authorization", "Bearer "+ac.RegistryToken)
-		return nil
+	if a.AuthConfig != nil {
+		ac, err := a.AuthConfig(ctx, req.Host, nil, nil)
+		if err == nil && ac.RegistryToken != "" {
+			req.Header.Set("Authorization", "Bearer "+ac.RegistryToken)
+			return nil
+		}
 	}
 	return a.Authorizer.Authorize(ctx, req)
 }
