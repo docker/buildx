@@ -1632,7 +1632,7 @@ func updateContext(t *build.Inputs, inp *Input) {
 			t.NamedContexts[k] = build.NamedContext{Path: inp.URL}
 			continue
 		}
-		if strings.HasPrefix(v.Path, "cwd://") || strings.HasPrefix(v.Path, "target:") || strings.HasPrefix(v.Path, "docker-image:") {
+		if strings.HasPrefix(v.Path, "cwd://") || strings.HasPrefix(v.Path, "target:") || strings.HasPrefix(v.Path, "docker-image:") || strings.HasPrefix(v.Path, "oci-layout://") {
 			continue
 		}
 		if urlutil.IsRemoteURL(v.Path) {
