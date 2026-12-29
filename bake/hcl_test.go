@@ -2020,6 +2020,31 @@ func TestTypedVarOverrides(t *testing.T) {
 			wantValue: "99",
 		},
 		{
+			name:      "integer larger than float64 precision",
+			varType:   "number",
+			override:  "9007199254740993",
+			wantValue: "9007199254740993",
+		},
+		{
+			name:      "decimal equals the same literal",
+			varType:   "number",
+			override:  "5.1",
+			argValue:  `FOO == 5.1 ? "equal" : "different"`,
+			wantValue: "equal",
+		},
+		{
+			name:         "number out of range",
+			varType:      "number",
+			override:     "1e400",
+			wantErrorMsg: "failed to parse FOO as number",
+		},
+		{
+			name:      "number too small for float64",
+			varType:   "number",
+			override:  "1e-400",
+			wantValue: "0",
+		},
+		{
 			name:      "unquoted string accepted",
 			varType:   "string",
 			override:  "hello",
@@ -2053,6 +2078,13 @@ func TestTypedVarOverrides(t *testing.T) {
 			override:  "3,1,4",
 			argValue:  `join("-", [for v in FOO: v + 1])`,
 			wantValue: "4-2-5",
+		},
+		{
+			name:      "CSV list of integers larger than float64 precision",
+			varType:   "list(number)",
+			override:  "9007199254740993,9007199254740995",
+			argValue:  `join("-", FOO)`,
+			wantValue: "9007199254740993-9007199254740995",
 		},
 		{
 			name:     "CSV set of numbers",
