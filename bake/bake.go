@@ -1889,7 +1889,7 @@ func toBuildOpt(t *Target, inp *Input) (*build.Options, error) {
 	bo.Session = append(bo.Session, secretAttachment)
 
 	bo.SSHSpecs = t.SSH
-	if len(bo.SSHSpecs) == 0 && buildflags.IsGitSSH(bi.ContextPath) || (inp != nil && buildflags.IsGitSSH(inp.URL)) {
+	if len(bo.SSHSpecs) == 0 && (buildflags.IsGitSSH(bi.ContextPath) || (inp != nil && buildflags.IsGitSSH(inp.URL))) {
 		bo.SSHSpecs = []*buildflags.SSH{{ID: "default"}}
 	}
 

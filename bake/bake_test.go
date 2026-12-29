@@ -2,6 +2,10 @@ package bake
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/docker/buildx/util/buildflags"
+	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/util/entitlements"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -3145,6 +3150,54 @@ func TestRemoteURLWithSubdir(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := remoteURLWithSubdir(tt.remote, tt.subdir)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestGitSSHDefault(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	require.NoError(t, err)
+	key := filepath.ToSlash(filepath.Join(t.TempDir(), "key"))
+	require.NoError(t, os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0600))
+	// a key file is accepted in place of an agent socket on all platforms
+	t.Setenv("SSH_AUTH_SOCK", key)
+
+	fp := File{
+		Name: "docker-bake.hcl",
+		Data: fmt.Appendf(nil, `
+target "unset" {
+	# not the remote repository, so only the definition URL can ask for ssh
+	context = "cwd://."
+}
+target "id" {
+	ssh = ["proj"]
+}
+target "path" {
+	ssh = ["default=%s"]
+}`, key),
+	}
+
+	tests := []struct {
+		url   string
+		unset []string
+	}{
+		{url: "https://github.com/docker/buildx.git", unset: []string{}},
+		{url: "ssh://git@github.com/docker/buildx.git", unset: []string{"default"}},
+		{url: "git@github.com:docker/buildx.git", unset: []string{"default"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.url, func(t *testing.T) {
+			m, _, err := ReadTargets(context.TODO(), []File{fp}, []string{"unset", "id", "path"}, nil, nil, nil, &EntitlementConf{})
+			require.NoError(t, err)
+
+			st := llb.Scratch()
+			bo, err := TargetsToBuildOpt(m, &Input{State: &st, URL: tt.url})
+			require.NoError(t, err)
+			assert.Equal(t, tt.unset, stringify(bo["unset"].SSHSpecs))
+			assert.Equal(t, []string{"proj"}, stringify(bo["id"].SSHSpecs))
+			assert.Equal(t, []string{"default=" + key}, stringify(bo["path"].SSHSpecs))
 		})
 	}
 }
