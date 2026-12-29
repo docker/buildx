@@ -1042,7 +1042,17 @@ func convertPrimitive(name, value string, target cty.Type) (cty.Value, error) {
 		if err != nil {
 			return cty.NilVal, errors.Wrapf(err, "failed to parse %s as number", name)
 		}
-		return cty.NumberVal(big.NewFloat(n)), nil
+		if n == 0 {
+			// zero, or too small for float64
+			return cty.NumberFloatVal(n), nil
+		}
+		// float64 rounds large integers, so parse the value again with the same
+		// precision and rounding as cty.ParseNumberVal.
+		f, _, err := big.ParseFloat(value, 0, 512, big.ToNearestEven)
+		if err != nil {
+			return cty.NilVal, errors.Wrapf(err, "failed to parse %s as number", name)
+		}
+		return cty.NumberVal(f), nil
 	default:
 		return cty.NilVal, errors.Errorf("%s of type %s is not a primitive", name, target.FriendlyName())
 	}
