@@ -712,21 +712,24 @@ The arguments for the `--no-cache-filter` flag must be names of stages.
 ### <a name="output"></a> Set the export action for the build result (-o, --output)
 
 ```text
--o, --output=[PATH,-,type=TYPE[,KEY=VALUE]
+-o, --output=[PATH,-,type=TYPE[,KEY=VALUE]]
 ```
 
 Sets the export action for the build result. The default output, when using the
-`docker` [build driver](https://docs.docker.com/build/builders/drivers/), is a container
-image exported to the local image store. The `--output` flag makes this step
-configurable allows export of results directly to the client's filesystem, an
-OCI image tarball, a registry, and more.
+`docker` [build driver](https://docs.docker.com/build/builders/drivers/), is a
+container image exported to the local image store. The `--output` flag makes
+this step configurable and allows exporting results directly to the client's
+filesystem, an OCI image tarball, a registry, and more.
 
-Buildx with `docker` driver only supports the local, tarball, and image
-[exporters](https://docs.docker.com/build/exporters/). The `docker-container`
-driver supports all exporters.
+Buildx with the `docker` driver supports all
+[exporters](https://docs.docker.com/build/exporters/) when Docker Engine uses
+the [containerd image store](https://docs.docker.com/engine/storage/containerd/).
+With legacy graph drivers, the `docker` driver only supports the `local`, `tar`,
+and `image` exporters; use the `docker-container` driver (or enable the
+containerd image store) for other exporters.
 
 If you only specify a filepath as the argument to `--output`, Buildx uses the
-local exporter. If the value is `-`, Buildx uses the `tar` exporter and writes
+`local` exporter. If the value is `-`, Buildx uses the `tar` exporter and writes
 the output to stdout.
 
 ```console
@@ -735,12 +738,13 @@ $ docker buildx build -o outdir .
 $ docker buildx build -o - . > out.tar
 $ docker buildx build -o type=docker .
 $ docker buildx build -o type=docker,dest=- . > myimage.tar
-$ docker buildx build -t tonistiigi/foo -o type=registry
+$ docker buildx build -t tonistiigi/foo -o type=registry .
+$ docker buildx build -t tonistiigi/foo -o type=registry,compression=zstd .
 ```
 
 You can export multiple outputs by repeating the flag.
 
-Supported exported types are:
+Supported export types are:
 
 - [`local`](#local)
 - [`tar`](#tar)
@@ -748,14 +752,15 @@ Supported exported types are:
 - [`docker`](#docker)
 - [`image`](#image)
 - [`registry`](#registry)
+- [`cacheonly`](#cacheonly)
 
 #### `local`
 
 The `local` export type writes all result files to a directory on the client. The
 new files will be owned by the current user. On multi-platform builds, all results
-will be put in subdirectories by their platform.
+will be put in subdirectories by their platform by default.
 
-Attribute key:
+Attribute keys:
 
 - `dest` - destination directory where files will be written
 - `mode` - write mode, either `copy` or `delete`. The default is `copy`.
@@ -763,6 +768,8 @@ Attribute key:
   result. It can be used without `--allow` when `dest` resolves to a
   subdirectory of the current working directory. If `dest` is the current working
   directory or resolves outside it, pass `--allow=buildx.local.delete`.
+- `platform-split` - Boolean to split multi-platform outputs into platform
+  subdirectories. Defaults to `true`.
 
 For more information, see
 [Local and tar exporters](https://docs.docker.com/build/exporters/local-tar/).
@@ -774,7 +781,7 @@ On multi-platform builds all results will be put in subdirectories by their plat
 
 Attribute key:
 
-- `dest` - destination path where tarball will be written. “-” writes to stdout.
+- `dest` - destination path where tarball will be written. `-` writes to stdout.
 
 For more information, see
 [Local and tar exporters](https://docs.docker.com/build/exporters/local-tar/).
@@ -783,30 +790,71 @@ For more information, see
 
 The `oci` export type writes the result image or manifest list as an [OCI image
 layout](https://github.com/opencontainers/image-spec/blob/v1.0.1/image-layout.md)
-tarball on the client.
+tarball (or directory when `tar=false`) on the client, without a legacy Docker
+`manifest.json`. It uses OCI media types by default (`oci-mediatypes=true`) and
+supports multi-platform images and build attestations (such as provenance and
+SBOM).
 
-Attribute key:
+Use `oci` instead of [`docker`](#docker) when exporting multi-platform images or
+images with attestations to a file, or when you want a standard OCI image
+layout. Tarballs created by the `oci` exporter can be loaded with
+`docker image load` when Docker Engine uses the
+[containerd image store](https://docs.docker.com/engine/storage/containerd/)
+(the default on fresh installations of Docker Engine 29.0 and later). Older
+engines using legacy graph drivers require the `docker` exporter format
+(`manifest.json`).
 
-- `dest` - destination path where tarball will be written. “-” writes to stdout.
+Attribute keys:
+
+- `dest` - destination path where the tarball (or directory when `tar=false`)
+  will be written. `-` writes to stdout when `tar=true`.
+- `name` - image name(s) for the exported image.
+- `tar` - Boolean to bundle the output as a tarball. Defaults to `true`; set to
+  `false` to write an unpacked OCI layout directory.
+- Also supports [common image export attributes](#common-image-export-attributes)
+  (`compression`, `compression-level`, `force-compression`, `oci-mediatypes`,
+  `annotation.<key>`, `rewrite-timestamp`).
 
 For more information, see
 [OCI and Docker exporters](https://docs.docker.com/build/exporters/oci-docker/).
 
 #### `docker`
 
-The `docker` export type writes the single-platform result image as a [Docker image
-specification](https://github.com/docker/docker/blob/v20.10.2/image/spec/v1.2.md)
-tarball on the client. Tarballs created by this exporter are also OCI compatible.
+The `docker` export type writes a single-platform result image as a [Docker
+image specification](https://github.com/moby/moby/blob/v25.0.0/image/spec/v1.2.md)
+tarball (containing `manifest.json` alongside an OCI image layout) on the
+client, or loads the result directly into Docker Engine when `dest` is omitted.
+It uses Docker media types by default (`oci-mediatypes=false`).
 
-The default image store in Docker Engine doesn't support loading multi-platform
-images. You can enable the containerd image store, or push multi-platform images
-is to directly push to a registry, see [`registry`](#registry).
+When writing to a file (`dest`), the `docker` exporter only supports
+single-platform images and does not support manifest lists or attestations (such
+as provenance and SBOM) — use the [`oci`](#oci) exporter if you need
+multi-platform images or attestations in a tarball. Use `docker` when you need a
+single-platform tarball that can be loaded via `docker image load` on any Docker
+Engine, including engines using legacy graph drivers.
+
+When `dest` is omitted (equivalent to [`--load`](#load)), Buildx loads the image
+directly into Docker Engine. If Docker Engine has the
+[containerd image store](https://docs.docker.com/engine/storage/containerd/)
+enabled, Buildx automatically uses the OCI image format when loading, preserving
+multi-platform images and attestations. With legacy graph drivers, loading
+multi-platform images and attestations is not supported — see how to
+[check for or enable the containerd image store](https://docs.docker.com/engine/storage/containerd/#enable-containerd-image-store-on-docker-engine),
+or push multi-platform images directly to a registry with
+[`registry`](#registry).
 
 Attribute keys:
 
-- `dest` - destination path where tarball will be written. If not specified,
-  the tar will be loaded automatically to the local image store.
-- `context` - name for the Docker context where to import the result
+- `dest` - destination path where the tarball (or directory when `tar=false`)
+  will be written. If omitted, the image is loaded automatically into the local
+  image store.
+- `context` - name of the Docker context where to import the result.
+- `name` - image name(s) for the exported image.
+- `tar` - Boolean to bundle the output as a tarball. Defaults to `true`; set to
+  `false` to write an unpacked directory.
+- Also supports [common image export attributes](#common-image-export-attributes)
+  (`compression`, `compression-level`, `force-compression`, `oci-mediatypes`,
+  `annotation.<key>`, `rewrite-timestamp`).
 
 For more information, see
 [OCI and Docker exporters](https://docs.docker.com/build/exporters/oci-docker/).
@@ -814,23 +862,65 @@ For more information, see
 #### `image`
 
 The `image` exporter writes the build result as an image or a manifest list. When
-using `docker` driver the image will appear in `docker images`. Optionally, image
-can be automatically pushed to a registry by specifying attributes.
+using the `docker` driver, the image appears in `docker images`. Optionally, the
+image can be pushed to a registry automatically by specifying attributes.
 
 Attribute keys:
 
 - `name` - name (references) for the new image.
 - `push` - Boolean to automatically push the image.
+- `push-by-digest` - Boolean to push an unnamed image by digest.
+- `registry.insecure` - Boolean to allow pushing to an insecure HTTP registry.
+- `unpack` - Boolean to unpack the image after creation (for containerd).
+- `store` - Boolean to store the resulting image in the worker's image store.
+- `oci-artifact` - Boolean to format attestations as OCI artifacts.
+- Also supports [common image export attributes](#common-image-export-attributes)
+  (`compression`, `compression-level`, `force-compression`, `oci-mediatypes`,
+  `annotation.<key>`, `rewrite-timestamp`).
 
-For more information, see
+For the full list of attributes, see
 [Image and registry exporters](https://docs.docker.com/build/exporters/image-registry/).
 
 #### `registry`
 
-The `registry` exporter is a shortcut for `type=image,push=true`.
+The `registry` exporter is a shortcut for `type=image,push=true,unpack=false`
+and supports the same attributes as [`image`](#image), including
+[common image export attributes](#common-image-export-attributes).
 
 For more information, see
 [Image and registry exporters](https://docs.docker.com/build/exporters/image-registry/).
+
+#### `cacheonly`
+
+The `cacheonly` exporter runs the build and updates the build cache without
+exporting a build output.
+
+For more information, see
+[Cache-only export](https://docs.docker.com/build/exporters/#cache-only-export).
+
+#### Common image export attributes
+
+The `oci`, `docker`, `image`, and `registry` exporters share additional
+configuration attributes:
+
+- `compression` - compression algorithm for image layers: `uncompressed`,
+  `gzip` (default), `estargz`, or `zstd`. See
+  [Compression](https://docs.docker.com/build/exporters/#compression).
+- `compression-level` - compression level (`0`–`9` for `gzip` and `estargz`,
+  `0`–`22` for `zstd`). See
+  [Compression](https://docs.docker.com/build/exporters/#compression).
+- `force-compression` - Boolean to force re-compressing imported layers when the
+  requested compression differs from the original. Defaults to `false`.
+- `oci-mediatypes` - Boolean to use OCI media types in manifests. Defaults to
+  `true` for `oci`, `image`, and `registry`, and `false` for `docker`. See
+  [OCI media types](https://docs.docker.com/build/exporters/#oci-media-types).
+- `annotation.<key>` - attach an OCI annotation to the exported image (see also
+  [`--annotation`](#annotation)).
+- `rewrite-timestamp` - Boolean to rewrite file timestamps in layers to
+  `SOURCE_DATE_EPOCH` for reproducible builds. Defaults to `false`.
+
+For full details and examples, see
+[Exporters configuration options](https://docs.docker.com/build/exporters/#configuration-options).
 
 ### <a name="platform"></a> Set the target platforms for the build (--platform)
 
