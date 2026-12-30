@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -20,12 +21,26 @@ import (
 	"github.com/containerd/containerd/v2/core/remotes"
 	"github.com/docker/buildx/util/resolver"
 	"github.com/docker/cli/cli/config/configfile"
+	"github.com/docker/cli/cli/config/types"
 	"github.com/moby/buildkit/client/ociindex"
 	"github.com/moby/buildkit/session/auth/authprovider"
 	"github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
+
+// Auth config errors must reach the caller even before the first registry challenge.
+func TestRegistryAuthConfigError(t *testing.T) {
+	t.Parallel()
+
+	wantErr := errors.New("credential helper failed")
+	r := New(Opt{Auth: func(context.Context, string, []string, authprovider.ExpireCachedAuthCheck) (types.AuthConfig, error) {
+		return types.AuthConfig{}, wantErr
+	}})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://registry.example.com/v2/", nil)
+	require.NoError(t, err)
+	require.ErrorIs(t, r.auth.Authorize(t.Context(), req), wantErr)
+}
 
 func TestRegistryResolverTLS(t *testing.T) {
 	t.Parallel()
